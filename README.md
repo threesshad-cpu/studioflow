@@ -62,7 +62,7 @@ Creative users often know the visual outcome they want—a luxury product shot, 
 | `FAL_KEY` | Required for `fal` mode | — | Server-side fal API key; never prefixed with `NEXT_PUBLIC_` |
 | `STUDIOFLOW_PROVIDER` | Optional | `mock` in development; `fal` in production | Selects `"mock"` or `"fal"`. Setting `"mock"` when `NODE_ENV === "production"` throws `ProviderConfigError`. |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Required in production `fal` mode | — | Distributed rate limiter, concurrency cap, idempotency dedupe, and failure cooldown. Production fails closed (`503`) if unset. |
-| `CLERK_SECRET_KEY` / `AUTH_SECRET` | Required in production `fal` mode | — | Managed auth readiness check (`503` if unset unless `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` is explicitly set). |
+| `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA` | Optional | `false` | V1 has **no user authentication**. Production live `fal` mode fails closed (`503`) unless a real auth provider is integrated or this is explicitly set to `"true"` for a controlled private beta. |
 | `STUDIOFLOW_RATE_LIMIT_MAX` / `_WINDOW_SEC` / `_MAX_CONCURRENCY` | Optional | `20` / `60s` / `2` | Per-client rate limit and active concurrency controls. |
 | `STUDIOFLOW_REQUEST_TIMEOUT_MS` | Optional | `120000` | Server-side timeout for `POST /api/agent` streams. |
 
@@ -88,9 +88,10 @@ $env:STUDIOFLOW_PROVIDER = "fal"
 npm run dev
 ```
 
-**Typecheck, zero-credit tests, and production build:**
+**Typecheck, lint, zero-credit tests, and production build:**
 ```bash
 npm run typecheck
+npm run lint
 npm test
 npm run build
 npm run start

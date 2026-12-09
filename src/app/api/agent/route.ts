@@ -5,9 +5,9 @@ import { getAgentProvider, ProviderConfigError } from "@/lib/agent-provider";
 import { extractSdkErrorDetails, sanitizeMessage } from "@/lib/fal-health";
 import { logServerEvent } from "@/lib/logger";
 import {
+  AUTHENTICATION_INTEGRATED,
   getRateLimiter,
   hashClientIdentifier,
-  isAuthConfigured,
 } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -188,7 +188,11 @@ export async function POST(request: NextRequest) {
   }
 
   const isProductionFal = process.env.NODE_ENV === "production" && provider.mode === "fal";
-  if (isProductionFal && !isAuthConfigured() && process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA !== "true") {
+  if (
+    isProductionFal &&
+    !AUTHENTICATION_INTEGRATED &&
+    process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA !== "true"
+  ) {
     logServerEvent({
       timestamp: new Date().toISOString(),
       requestId,
@@ -199,12 +203,12 @@ export async function POST(request: NextRequest) {
       durationMs: Date.now() - startedAtMs,
       status: "rejected",
       httpStatus: 503,
-      errorClass: "auth_unconfigured",
+      errorClass: "auth_not_integrated",
     });
     return Response.json(
       {
         error:
-          "Live generation in production requires an authentication provider (or explicit beta override). See docs/PRODUCTION_READINESS.md.",
+          "Live generation in production is disabled because user authentication is not integrated. See docs/PRODUCTION_READINESS.md.",
       },
       { status: 503, headers: { "X-Request-Id": requestId } }
     );

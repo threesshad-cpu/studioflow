@@ -16,8 +16,9 @@ This document tracks the implemented hardening controls, external prerequisites,
   - Production: `UpstashRateLimiter` over HTTPS REST (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`).
   - **Fail-closed:** In `NODE_ENV=production` with `fal` active, requests are rejected (`503`) if Upstash Redis is not configured.
 - **Production authentication guard (`src/app/api/agent/route.ts`):**
-  - No multi-user auth provider is integrated in V1.
-  - In `NODE_ENV=production` with `fal` active, requests fail closed (`503`) unless an external auth secret (`CLERK_SECRET_KEY` or `AUTH_SECRET`) is configured or `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` is explicitly set for a controlled beta.
+  - **No user authentication provider is integrated in V1** (`AUTHENTICATION_INTEGRATED = false`). StudioFlow does not treat environment variable presence or `localStorage` session IDs as authentication.
+  - In `NODE_ENV=production` with `fal` active, `/api/agent` **fails closed (`503`)** unless `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` is explicitly opted in for a controlled private beta.
+  - Local `mock` development (`NODE_ENV !== "production"`) remains usable without authentication at zero fal spend.
 - **SSE reliability & timeouts:** `Cache-Control: no-store, no-cache, no-transform, must-revalidate`, `X-Request-Id` correlation headers, linked client-disconnect + server-timeout `AbortController`, and single terminal event guarantees.
 - **Privacy-safe structured logging (`src/lib/logger.ts`):** Emits JSON logs with `requestId`, `operation`, `provider`, `model`, `durationMs`, `status`, sanitized `errorCode`, and `rateLimitEvent`. Never logs `FAL_KEY`, tokens, headers, or user prompts.
 - **Security headers (`next.config.ts`):** `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: DENY`, `Permissions-Policy`, `poweredByHeader: false`, and `Strict-Transport-Security` in production.
@@ -29,7 +30,7 @@ This document tracks the implemented hardening controls, external prerequisites,
 
 1. **fal.ai Account & Spend Limits:** Configure `FAL_KEY` (server-side only) and set monthly/daily spend caps directly in the fal.ai billing dashboard.
 2. **Upstash Redis (Distributed Rate Limiting):** Provision an Upstash Redis database and set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
-3. **Managed Authentication (Recommended before public launch):** Integrate Clerk or Auth.js (`CLERK_SECRET_KEY` / `AUTH_SECRET`) and enforce session verification inside `POST /api/agent` before removing `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA`.
+3. **Managed Authentication (Required before open public launch):** Integrate Clerk or Auth.js and enforce verified user session/token checks inside `POST /api/agent` (updating `AUTHENTICATION_INTEGRATED` only after real token verification is wired) before removing the fail-closed guard.
 
 ---
 

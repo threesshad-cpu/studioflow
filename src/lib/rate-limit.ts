@@ -319,12 +319,11 @@ export function isDistributedRateLimiterConfigured(): boolean {
   );
 }
 
-export function isAuthConfigured(): boolean {
-  // Multi-user auth is not yet integrated in V1; returns true only if an external auth provider secret is configured.
-  return Boolean(
-    process.env.CLERK_SECRET_KEY?.trim() || process.env.AUTH_SECRET?.trim()
-  );
-}
+/**
+ * Multi-user authentication is not integrated in V1.
+ * Do not infer authentication from environment variable presence.
+ */
+export const AUTHENTICATION_INTEGRATED = false;
 
 export function getRateLimiter(): RateLimiter | null {
   const url = process.env.UPSTASH_REDIS_REST_URL?.trim();

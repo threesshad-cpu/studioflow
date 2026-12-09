@@ -25,6 +25,9 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
+      - name: ESLint check
+        run: npm run lint
+
       - name: Zero-credit regression tests
         run: npm test
 

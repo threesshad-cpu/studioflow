@@ -1,5 +1,8 @@
 import { getProviderSelection, ProviderConfigError, type ProviderMode } from "@/lib/agent-provider";
-import { isAuthConfigured, isDistributedRateLimiterConfigured } from "@/lib/rate-limit";
+import {
+  AUTHENTICATION_INTEGRATED,
+  isDistributedRateLimiterConfigured,
+} from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,7 +16,8 @@ type HealthResponse = {
   mockAllowed: boolean;
   readiness: {
     distributedRateLimiterConfigured: boolean;
-    authConfigured: boolean;
+    authenticationIntegrated: boolean;
+    unauthenticatedBetaEnabled: boolean;
   };
   providerError?: string;
 };
@@ -53,7 +57,9 @@ export async function GET() {
     mockAllowed,
     readiness: {
       distributedRateLimiterConfigured: isDistributedRateLimiterConfigured(),
-      authConfigured: isAuthConfigured(),
+      authenticationIntegrated: AUTHENTICATION_INTEGRATED,
+      unauthenticatedBetaEnabled:
+        process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA === "true",
     },
     ...(providerError ? { providerError } : {}),
   };

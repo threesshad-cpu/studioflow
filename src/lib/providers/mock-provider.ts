@@ -1,5 +1,5 @@
 import type { AgentAnswer } from "@fal-ai/client";
-import type { AgentProvider, AgentSnapshot } from "@/lib/agent-provider";
+import type { AgentProvider } from "@/lib/agent-provider";
 
 type AssetKey = "perfume" | "glasshouse" | "tokyo_video";
 
