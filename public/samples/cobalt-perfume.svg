@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" width="800" height="600">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="45%" r="65%">
+      <stop offset="0%" stop-color="#1b2b52"/>
+      <stop offset="55%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#06070c"/>
+    </radialGradient>
+    <linearGradient id="bottle" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4e8cff"/>
+      <stop offset="45%" stop-color="#1c49c2"/>
+      <stop offset="100%" stop-color="#0c1f5c"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1e222d"/>
+      <stop offset="50%" stop-color="#485063"/>
+      <stop offset="100%" stop-color="#181b24"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#b8d4ff" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#b8d4ff" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="600" fill="url(#bg)"/>
+  <ellipse cx="400" cy="485" rx="190" ry="26" fill="#04060d" opacity="0.85"/>
+  <ellipse cx="400" cy="480" rx="140" ry="14" fill="#2c64ff" opacity="0.25"/>
+  <rect x="355" y="128" width="90" height="58" rx="8" fill="url(#cap)"/>
+  <rect x="372" y="186" width="56" height="22" fill="#2b3448"/>
+  <rect x="290" y="208" width="220" height="262" rx="28" fill="url(#bottle)" stroke="#75a7ff" stroke-opacity="0.35" stroke-width="2"/>
+  <rect x="314" y="228" width="22" height="218" rx="11" fill="url(#shine)"/>
+  <rect x="336" y="294" width="128" height="86" rx="8" fill="#0a0d16" fill-opacity="0.72" stroke="#8ab4ff" stroke-opacity="0.3"/>
+  <text x="400" y="332" text-anchor="middle" fill="#e6eeff" font-family="Inter, Arial, sans-serif" font-size="16" letter-spacing="5" font-weight="600">AZURE NOIR</text>
+  <text x="400" y="356" text-anchor="middle" fill="#89a8e8" font-family="Inter, Arial, sans-serif" font-size="10" letter-spacing="3">EAU DE PARFUM</text>
+  <rect x="24" y="24" width="196" height="28" rx="6" fill="#141722" stroke="#b8f36b" stroke-opacity="0.45"/>
+  <text x="122" y="42" text-anchor="middle" fill="#b8f36b" font-family="Inter, Arial, sans-serif" font-size="10" letter-spacing="1.5" font-weight="700">LOCAL MOCK SAMPLE</text>
+</svg>
