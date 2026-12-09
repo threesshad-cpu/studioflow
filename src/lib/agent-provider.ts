@@ -38,6 +38,8 @@ export interface AgentProvider {
     conversation?: string;
     aspectRatio?: AspectRatioInput;
     outputMode?: OutputModeInput;
+    idempotencyKey?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
   }): AsyncIterable<AgentSnapshot>;
   answerInput(params: {
@@ -45,6 +47,8 @@ export interface AgentProvider {
     inputRequestId: string;
     answer: AgentAnswer;
     conversation?: string;
+    idempotencyKey?: string;
+    timeoutMs?: number;
     signal?: AbortSignal;
   }): AsyncIterable<AgentSnapshot>;
 }

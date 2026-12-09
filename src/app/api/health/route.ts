@@ -1,4 +1,5 @@
 import { getProviderSelection, ProviderConfigError, type ProviderMode } from "@/lib/agent-provider";
+import { isAuthConfigured, isDistributedRateLimiterConfigured } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,6 +11,10 @@ type HealthResponse = {
   provider: ProviderMode;
   isMock: boolean;
   mockAllowed: boolean;
+  readiness: {
+    distributedRateLimiterConfigured: boolean;
+    authConfigured: boolean;
+  };
   providerError?: string;
 };
 
@@ -46,6 +51,10 @@ export async function GET() {
     provider,
     isMock: provider === "mock",
     mockAllowed,
+    readiness: {
+      distributedRateLimiterConfigured: isDistributedRateLimiterConfigured(),
+      authConfigured: isAuthConfigured(),
+    },
     ...(providerError ? { providerError } : {}),
   };
 

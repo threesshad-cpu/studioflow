@@ -85,7 +85,7 @@ export function createFalProvider(
   return {
     mode: "fal",
 
-    async *streamTurn({ input, conversation, aspectRatio, signal }) {
+    async *streamTurn({ input, conversation, aspectRatio, idempotencyKey, timeoutMs, signal }) {
       const agent = await getAgent();
 
       const request: AgentRequest = {
@@ -104,12 +104,16 @@ export function createFalProvider(
           : {}),
       };
 
-      for await (const snapshot of agent.stream(request, { signal })) {
+      for await (const snapshot of agent.stream(request, {
+        signal,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+      })) {
         yield toAgentSnapshot(snapshot, input, conversation);
       }
     },
 
-    async *answerInput({ responseId, inputRequestId, answer, conversation, signal }) {
+    async *answerInput({ responseId, inputRequestId, answer, conversation, idempotencyKey, timeoutMs, signal }) {
       const agent = await getAgent();
       const accepted = await agent.responses.answer(
         responseId,
@@ -117,7 +121,11 @@ export function createFalProvider(
           input_request_id: inputRequestId,
           answer,
         },
-        { signal }
+        {
+          signal,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+        }
       );
       yield toAgentSnapshot(accepted, undefined, conversation);
 
@@ -127,7 +135,10 @@ export function createFalProvider(
         accepted.status !== "cancelled" &&
         accepted.status !== "incomplete"
       ) {
-        for await (const snapshot of agent.responses.stream(responseId, { signal })) {
+        for await (const snapshot of agent.responses.stream(responseId, {
+          signal,
+          ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+        })) {
           yield toAgentSnapshot(snapshot, undefined, conversation);
         }
       }

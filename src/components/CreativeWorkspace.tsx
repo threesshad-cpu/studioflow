@@ -1,17 +1,24 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssetDock } from "@/components/AssetDock";
 import { CreativeThread } from "@/components/CreativeThread";
 import { FloatingComposer } from "@/components/FloatingComposer";
-import { MediaLightbox } from "@/components/MediaLightbox";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { SpatialHeader } from "@/components/SpatialHeader";
+
+const MediaLightbox = dynamic(
+  () => import("@/components/MediaLightbox").then((mod) => mod.MediaLightbox),
+  { ssr: false }
+);
 import {
   applySnapshotToMessages,
   deserializeSessions,
   extractSessionAssets,
+  MAX_STORED_SESSIONS,
   parseHealthPayload,
+  saveSessionsToStorage,
 } from "@/lib/studio-state";
 import {
   type AspectRatioOption,
@@ -61,6 +68,14 @@ export function CreativeWorkspace() {
   const [lightboxAsset, setLightboxAsset] = useState<AssetEntry | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const activeStreamAbortRef = useRef<AbortController | null>(null);
+
+  // Abort any in-flight SSE stream on unmount
+  useEffect(() => {
+    return () => {
+      activeStreamAbortRef.current?.abort();
+    };
+  }, []);
 
   // Safe client-only hydration for localStorage sessions & responsive panels
   useEffect(() => {
@@ -68,7 +83,14 @@ export function CreativeWorkspace() {
       if (window.innerWidth < 1120) setDockOpen(false);
       if (window.innerWidth < 820) setSidebarCollapsed(true);
 
-      const parsed = deserializeSessions(window.localStorage.getItem(STORAGE_KEY));
+      let storedRaw: string | null = null;
+      try {
+        storedRaw = window.localStorage.getItem(STORAGE_KEY);
+      } catch {
+        storedRaw = null;
+      }
+
+      const parsed = deserializeSessions(storedRaw);
       if (parsed.length > 0) {
         setSessions(parsed);
         const latest = parsed[0];
@@ -99,12 +121,8 @@ export function CreativeWorkspace() {
 
     setSessions((prev) => {
       const others = prev.filter((s) => s.id !== activeSessionId);
-      const next = [updatedRecord, ...others].slice(0, 15);
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
+      const next = [updatedRecord, ...others].slice(0, MAX_STORED_SESSIONS);
+      saveSessionsToStorage(window.localStorage, STORAGE_KEY, next);
       return next;
     });
   }, [messages, conversation, activeSessionId, hydrated]);
@@ -200,14 +218,28 @@ export function CreativeWorkspace() {
       const { value: chunk, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(chunk, { stream: true });
-      const frames = buffer.split("\n\n");
+      const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? "";
 
       for (const frame of frames) {
-        const event = frame.match(/^event:\s*(.+)$/m)?.[1]?.trim();
-        const dataLine = frame.match(/^data:\s*(.+)$/m)?.[1];
-        if (!event || !dataLine) continue;
-        const data = JSON.parse(dataLine);
+        const lines = frame.split(/\r?\n/);
+        let event = "";
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            event = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (!event || dataLines.length === 0) continue;
+
+        let data: Record<string, unknown>;
+        try {
+          data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
 
         if (event === "snapshot") {
           if (typeof data?.conversation_id === "string" && data.conversation_id) {
@@ -221,13 +253,23 @@ export function CreativeWorkspace() {
           setMessages((current) => applySnapshotToMessages(current, assistantId, data).messages);
         }
         if (event === "failure") {
-          const errMsg = data.error || "The agent request failed.";
+          const errMsg =
+            typeof data.error === "string" && data.error
+              ? data.error
+              : "The agent request failed.";
           setNotice(errMsg);
           setMessages((current) =>
             current.map((message) =>
               message.id === assistantId
                 ? { ...message, pending: false, status: "failed", errorText: errMsg }
                 : message
+            )
+          );
+        }
+        if (event === "done") {
+          setMessages((current) =>
+            current.map((message) =>
+              message.id === assistantId ? { ...message, pending: false } : message
             )
           );
         }
@@ -255,7 +297,10 @@ export function CreativeWorkspace() {
       text: clean,
     };
     const assistantId = crypto.randomUUID();
+    const idempotencyKey = crypto.randomUUID();
     const optimisticProvider = runtimeProvider === "unknown" ? undefined : runtimeProvider;
+    const controller = new AbortController();
+    activeStreamAbortRef.current = controller;
 
     setMessages((current) => [
       ...current,
@@ -280,15 +325,20 @@ export function CreativeWorkspace() {
       const response = await fetch("/api/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           input: clean,
           conversation: conversation ?? undefined,
           aspectRatio,
           outputMode,
+          idempotencyKey,
         }),
       });
       await consumeStream(response, assistantId);
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
       const message = error instanceof Error ? error.message : "Something went wrong.";
       setNotice(message);
       setMessages((current) =>
@@ -305,6 +355,7 @@ export function CreativeWorkspace() {
         )
       );
     } finally {
+      activeStreamAbortRef.current = null;
       setBusy(false);
       requestAnimationFrame(() =>
         scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" })
@@ -322,6 +373,10 @@ export function CreativeWorkspace() {
     setNotice("");
     setBusy(true);
 
+    const idempotencyKey = crypto.randomUUID();
+    const controller = new AbortController();
+    activeStreamAbortRef.current = controller;
+
     setMessages((current) =>
       current.map((item) =>
         item.id === assistantId
@@ -334,15 +389,20 @@ export function CreativeWorkspace() {
       const response = await fetch("/api/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           responseId,
           inputRequestId,
           answer,
           conversation: conversation ?? undefined,
+          idempotencyKey,
         }),
       });
       await consumeStream(response, assistantId);
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
       const message = error instanceof Error ? error.message : "Could not submit your answer.";
       setNotice(message);
       setMessages((current) =>
@@ -353,6 +413,7 @@ export function CreativeWorkspace() {
         )
       );
     } finally {
+      activeStreamAbortRef.current = null;
       setBusy(false);
     }
   }
@@ -382,10 +443,8 @@ export function CreativeWorkspace() {
     if (busy) return;
     setSessions((prev) => {
       const next = prev.filter((s) => s.id !== sessionId);
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore
+      if (typeof window !== "undefined") {
+        saveSessionsToStorage(window.localStorage, STORAGE_KEY, next);
       }
       return next;
     });

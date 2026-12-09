@@ -233,19 +233,83 @@ export function extractSessionAssets(messages: Message[]): AssetEntry[] {
   return items;
 }
 
+export const SESSION_SCHEMA_VERSION = 1;
+export const MAX_STORED_SESSIONS = 15;
+export const MAX_MESSAGES_PER_SESSION = 60;
+
+type VersionedSessionEnvelope = {
+  version: number;
+  sessions: SessionRecord[];
+};
+
+function sanitizeSessionList(items: unknown[]): SessionRecord[] {
+  return items
+    .filter(
+      (item): item is SessionRecord =>
+        Boolean(item && typeof item === "object" && typeof (item as SessionRecord).id === "string")
+    )
+    .slice(0, MAX_STORED_SESSIONS)
+    .map((session) => ({
+      ...session,
+      title: typeof session.title === "string" && session.title.trim() ? session.title : "Untitled creation",
+      updatedAt: typeof session.updatedAt === "number" ? session.updatedAt : Date.now(),
+      messages: Array.isArray(session.messages)
+        ? session.messages
+            .filter((m): m is Message => Boolean(m && typeof m === "object" && typeof m.id === "string"))
+            .slice(-MAX_MESSAGES_PER_SESSION)
+            .map((m) => ({ ...m, pending: false }))
+        : [],
+    }));
+}
+
+export function serializeSessions(sessions: SessionRecord[]): string {
+  const payload: VersionedSessionEnvelope = {
+    version: SESSION_SCHEMA_VERSION,
+    sessions: sanitizeSessionList(sessions),
+  };
+  return JSON.stringify(payload);
+}
+
+export function saveSessionsToStorage(
+  storage: Pick<Storage, "setItem">,
+  key: string,
+  sessions: SessionRecord[]
+): { saved: boolean; trimmed: boolean } {
+  const candidates = [
+    sessions.slice(0, MAX_STORED_SESSIONS),
+    sessions.slice(0, 5),
+    sessions.slice(0, 1),
+  ];
+
+  for (let i = 0; i < candidates.length; i++) {
+    try {
+      storage.setItem(key, serializeSessions(candidates[i]));
+      return { saved: true, trimmed: i > 0 };
+    } catch {
+      // Retry with smaller bounded slice if storage quota is exceeded
+    }
+  }
+
+  return { saved: false, trimmed: false };
+}
+
 export function deserializeSessions(raw: string | null): SessionRecord[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is SessionRecord => Boolean(item && typeof item === "object" && typeof item.id === "string"))
-      .map((session) => ({
-        ...session,
-        messages: Array.isArray(session.messages)
-          ? session.messages.map((m) => ({ ...m, pending: false }))
-          : [],
-      }));
+    if (Array.isArray(parsed)) {
+      // Migrate legacy v0 unversioned session arrays safely
+      return sanitizeSessionList(parsed);
+    }
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "sessions" in parsed &&
+      Array.isArray((parsed as VersionedSessionEnvelope).sessions)
+    ) {
+      return sanitizeSessionList((parsed as VersionedSessionEnvelope).sessions);
+    }
+    return [];
   } catch {
     return [];
   }

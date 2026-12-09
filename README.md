@@ -49,6 +49,7 @@ Creative users often know the visual outcome they want—a luxury product shot, 
 
 ## Technology stack
 
+- Node.js `22` LTS (CI & runtime target)
 - Next.js `15.5.6` (App Router), React `19.1.0`, TypeScript `5.9.0`
 - `@fal-ai/client` `1.11.0-alpha.4`
 - Zod `4.1.12`
@@ -60,6 +61,10 @@ Creative users often know the visual outcome they want—a luxury product shot, 
 |---|---|---|---|
 | `FAL_KEY` | Required for `fal` mode | — | Server-side fal API key; never prefixed with `NEXT_PUBLIC_` |
 | `STUDIOFLOW_PROVIDER` | Optional | `mock` in development; `fal` in production | Selects `"mock"` or `"fal"`. Setting `"mock"` when `NODE_ENV === "production"` throws `ProviderConfigError`. |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Required in production `fal` mode | — | Distributed rate limiter, concurrency cap, idempotency dedupe, and failure cooldown. Production fails closed (`503`) if unset. |
+| `CLERK_SECRET_KEY` / `AUTH_SECRET` | Required in production `fal` mode | — | Managed auth readiness check (`503` if unset unless `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` is explicitly set). |
+| `STUDIOFLOW_RATE_LIMIT_MAX` / `_WINDOW_SEC` / `_MAX_CONCURRENCY` | Optional | `20` / `60s` / `2` | Per-client rate limit and active concurrency controls. |
+| `STUDIOFLOW_REQUEST_TIMEOUT_MS` | Optional | `120000` | Server-side timeout for `POST /api/agent` streams. |
 
 ## Installation & setup
 
@@ -83,26 +88,34 @@ $env:STUDIOFLOW_PROVIDER = "fal"
 npm run dev
 ```
 
-**Typecheck and production build:**
+**Typecheck, zero-credit tests, and production build:**
 ```bash
-npx tsc --noEmit
+npm run typecheck
+npm test
 npm run build
 npm run start
 ```
 
 **Read-only health endpoints:**
-- `GET /api/health` — active `provider`, `isMock`, `mockAllowed`, and `FAL_KEY` presence
+- `GET /api/health` — active `provider`, `isMock`, `mockAllowed`, `FAL_KEY` presence, and `readiness` flags
 - `GET /api/health/agent` — read-only `client.agent.conversations.list({ limit: 1 })` auth check
 - `GET /api/health/models` — unauthenticated `GET https://api.fal.ai/v1/models` check
+
+## Production deployment, operations & troubleshooting
+
+- See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for implemented controls, third-party prerequisites (fal billing caps, Upstash Redis, managed auth), launch checklist, and rollback steps.
+- **HTTP 503 on `/api/agent` in production:** Expected fail-closed behavior when `UPSTASH_REDIS_REST_URL`/`TOKEN` or authentication configuration is missing.
+- **HTTP 429 on `/api/agent`:** Rate limit, concurrency cap, failure cooldown, or duplicate `idempotencyKey` triggered; respect the `Retry-After` header.
 
 ## Known limitations
 
 - The SDK-first `falAgent.stream()` and `answerInput()` path in `src/lib/providers/fal-provider.ts` has been verified with TypeScript, production build, and mocked SDK adapter tests; it has **not** yet been executed end-to-end against the live fal Agent service.
 - Video generation (`Video · Soon`), reference media/URL uploads (`Attach · Soon`), and in-place image editing are not implemented in Version 1.
-- Session history is stored locally in browser `localStorage` rather than a multi-user database.
+- Session history is stored locally in browser `localStorage` (versioned schema `v1`, bounded to 15 sessions) rather than a multi-user database.
 
 ## Security notes
 
 - `FAL_KEY` is read exclusively in server-side Node routes/modules and is never bundled into client JavaScript.
-- Error messages from the SDK are sanitized via `sanitizeMessage()` in `src/lib/fal-health.ts` to redact key-like tokens before reaching the browser.
+- Error messages from the SDK are sanitized via `sanitizeMessage()` in `src/lib/fal-health.ts` and structured logs (`src/lib/logger.ts`) omit prompts, tokens, and headers.
+- Security headers (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Permissions-Policy`, and production `Strict-Transport-Security`) are configured in `next.config.ts`.
 - Mock mode cannot be enabled in production (`NODE_ENV === "production"`).
