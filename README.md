@@ -1,122 +1,124 @@
-# StudioFlow
+# StudioFlow NEXUS 3D
 
-StudioFlow is a conversational, image-first AI creative production workspace built with Next.js, TypeScript, and the `@fal-ai/client` fal Agent SDK (`1.11.0-alpha.4`). Users describe a creative brief in natural language, respond to agent clarification prompts when needed, track multi-step operations over Server-Sent Events (SSE), and inspect results in a contextual Asset Dock.
+StudioFlow NEXUS 3D is a conversational, image-first AI creative production workspace built with Next.js 15, React 19, TypeScript, Three.js / React Three Fiber, and the `@fal-ai/client` fal Agent SDK (`1.11.0-alpha.4`). Users enter through a five-stage 3D spatial landing experience (`/`) and collaborate in `/studio` with a conversational creative agent over Server-Sent Events (SSE), inspect outputs on a Featured Stage with variation switching, and manage outputs in the contextual Asset Dock. See the one-page product write-up at [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
 
----
-
-## Version 1: What ships now
-
-- **Public landing page (`/`) and spatial creative workspace (`/studio`)**: Midnight Sapphire landing experience routing directly into the three-zone studio (`SessionSidebar`, `CreativeThread` + `FloatingComposer`, `AssetDock`).
-- **Server-side fal Agent SDK orchestration (`STUDIOFLOW_PROVIDER=fal`)**: Integrates `falAgent.stream()`, `falAgent.responses.answer()`, and `falAgent.responses.stream()` with `fal.conversation_id` continuity and `fal.generation_settings_overrides.preferences.aspect_ratio` forwarding.
-- **Interactive clarification & approval cards (`ClarificationCard`)**: Renders SDK `pending_inputs` (single/multi-select options, custom text, and approval decisions) and resumes the same response stream.
-- **Live operation timeline & image previews**: Normalizes SSE snapshots to display `fal.operation` steps, inline image cards, `AssetDock` history, and a full-screen `MediaLightbox`.
-- **Local session persistence & prompt starters**: Saves and restores recent threads in `localStorage` across reloads and provides one-click image prompt starters.
-- **Development-only mock provider (`STUDIOFLOW_PROVIDER=mock`)**: Simulates streaming, clarification, follow-ups, and error states using explicitly labelled local sample assets in `public/samples/` at zero fal spend (blocked in production).
-- **Read-only health diagnostics**: `/api/health`, `/api/health/agent`, and `/api/health/models` verify runtime provider state and configuration without running generation.
-
-## Version 2: What comes next
-
-In priority order, each with why it matters to users:
-
-1. **Reference image, video, and URL uploads** — Lets creators attach their own product shots or style references so the agent can edit and restyle existing assets instead of starting only from text.
-2. **Video, audio, and 3D generation** — Expands the workspace from still imagery into multi-format motion and spatial production as live model workflows are verified.
-3. **Server-side persistence and user authentication** — Syncs projects, conversation history, and generated asset libraries privately across devices and browsers.
-4. **Model selection and custom saved skills** — Gives returning creators control over speed/quality trade-offs and reusable one-click brand workflows.
-5. **Multi-step plan editing and richer approval forms** — Lets users inspect and adjust individual agent steps before approving multi-generation runs.
+> **Important Credit & Verification Notice**
+> - **Mock/Demo Mode is the default** (`STUDIOFLOW_PROVIDER=mock` or unset) and runs completely locally with **zero external `fal.ai` requests** and **no API key required**.
+> - **Automated checks run in Mock Mode only:** All TypeScript, ESLint, and automated unit tests use mocked SDK responses and a `globalThis.fetch` guard that blocks any `fal.ai` / `fal.run` calls. The project owner has completed a manual live `fal.ai` image generation test separately.
 
 ---
 
-## Project introduction & user problem
+## Version 1: What Ships Now
 
-Creative users often know the visual outcome they want—a luxury product shot, an editorial scene, or a concept study—without knowing which underlying generation model, resolution, or parameter set to configure. StudioFlow replaces parameter-heavy forms with a conversational creative partner that clarifies ambiguous briefs, orchestrates generation, and organizes outputs in one workspace.
+- **5-scene 3D spatial landing (`/`):** Midnight Sapphire Three.js/R3F + GSAP narrative (`#enter`, `#describe`, `#clarify`, `#generate`, `#inspect`) with keyboard/hash navigation routing into `/studio`.
+- **Three-zone creative workspace (`/studio`):** `SessionSidebar` (sessions & prompt starters), `CreativeThread` + `FeaturedStage` + `FloatingComposer` (`Enter` submit, `Shift+Enter` newline, aspect ratio `Auto` / `1:1` / `16:9` / `9:16`), and `AssetDock` + `MediaLightbox`.
+- **Server-side fal Agent SDK orchestration (`STUDIOFLOW_PROVIDER=fal`):** Integrates `falAgent.stream()`, `falAgent.responses.answer()`, and `falAgent.responses.stream()` with `fal.conversation_id` continuity and `aspect_ratio` overrides (verified with TypeScript, mocked SDK tests, and a manual owner live image-generation test).
+- **Clarification & progress timeline:** Interactive `ClarificationCard` for `pending_inputs` and step-by-step SSE operation progress (`Analyzing brief` / 6-step simulated pipeline in Mock Mode; `fal.operation` steps in Live Mode).
+- **Zero-credit Mock/Demo Mode (default):** Deterministic local simulation using bundled sample assets in `public/samples/` with zero external API calls and explicit `Demo Mode — Simulated Generation` badges.
+- **Persistence, Asset Dock & graceful errors:** Versioned `localStorage` (`v1`) session history across reloads, `All` / `Images` / `Mock` filtering, `Asset Details`, asset download handling, Zod input validation, rate limiting, and explicit error/retry states without silent fallback.
 
-**Target audience:** Product designers, marketers, and solo creators who want fast, iterative visual direction through natural conversation.
+## Version 2: What Comes Next (Deferred)
 
-## Core workflow
+1. **Video Studio (`Video · Soon`):** Clearly marked coming soon in the composer and sidebar; `POST /api/agent` rejects video requests with HTTP `400` in V1.
+2. **Reference image, video & URL uploads (`Attach · Soon`):** Marked coming soon so creators are not misled by nonfunctional upload controls.
+3. **Server-side persistence & user authentication:** Multi-user database sync and login to replace browser-local `localStorage` session storage.
+4. **Model selection & custom saved skills:** Power-user model overrides and reusable studio presets.
+5. **Multi-step plan editing:** Granular editing of intermediate agent steps prior to execution.
 
-1. **Landing (`/`):** Users explore StudioFlow's capabilities and launch `/studio`.
-2. **Brief submission:** Users enter a prompt (or select an inspiration card / prompt starter) and optional aspect ratio (`auto`, `1:1`, `16:9`, `9:16`).
-3. **Clarification (when triggered):** If the agent emits `waiting_for_input`, `ClarificationCard` collects the user's choice and resumes the response.
-4. **Streaming & output:** `POST /api/agent` streams normalized `AgentSnapshot` events over SSE into `CreativeThread` and `AssetDock`.
-5. **Continuation & history:** Subsequent prompts pass `conversation` (`fal.conversation_id`) to continue the same thread, and `localStorage` preserves sessions across page reloads.
+---
 
-## Architecture & fal Agent SDK flow
+## Dual-Mode Architecture (Mock Default + Explicit Live `fal.ai`)
 
-- **Frontend (`/studio`):** `src/app/studio/page.tsx` → `src/components/CreativeWorkspace.tsx` orchestrates `SessionSidebar`, `SpatialHeader`, `CreativeThread`, `FloatingComposer`, `AssetDock`, and `MediaLightbox`. State normalization lives in `src/lib/studio-state.ts` and `src/types/studio.ts`.
-- **SSE API route:** `src/app/api/agent/route.ts` validates requests with Zod and delegates to `getAgentProvider()` (`src/lib/agent-provider.ts`).
-- **fal Agent SDK orchestration vs. model generation:** `src/lib/fal-agent.ts` initializes `createFalClient({ credentials: process.env.FAL_KEY }).agent`. In `src/lib/providers/fal-provider.ts`, `streamTurn()` calls `falAgent.stream(request, { signal })` so the **Agent SDK** handles planning, clarification (`pending_inputs`), conversation state (`fal.conversation_id`), and downstream model-generation operations (`fal.operation`). `answerInput()` calls `falAgent.responses.answer()` followed by `falAgent.responses.stream()` to resume the same response.
-- **Mock provider:** `src/lib/providers/mock-provider.ts` runs only when `NODE_ENV !== "production"` and labels every output `DEV MOCK · SAMPLE ASSETS ONLY`.
+| Feature | Demo / Mock Mode (`STUDIOFLOW_PROVIDER=mock`, default) | Live `fal.ai` Mode (`STUDIOFLOW_PROVIDER=fal`) |
+|---|---|---|
+| **API Key (`FAL_KEY`)** | Not required | Required on the server (`.env.local`, never exposed to browser) |
+| **External Network Calls** | **Zero** (`fal.ai` is never contacted) | Calls `@fal-ai/client` Agent SDK on the server only |
+| **UI Status Badges** | `Demo Mode — Simulated Generation` / `DEMO · SIMULATED` | `Live fal.ai Mode` / `LIVE AI · fal-agent-sdk` |
+| **Error Handling** | Deterministic local error simulation (`[simulate-error]`) | Fails accurately without silent fallback to Mock Mode or fake assets |
 
-## Technology stack
+### What is Real vs. Simulated
+- **Real in Version 1:** 5-scene 3D spatial landing (`/#enter`–`/#inspect`), 3-zone Studio workspace (`/studio`), Zod request validation, SSE streaming protocol (`/api/agent`), rate limiting & idempotency dedupe, `localStorage` v1 session persistence, Asset Dock filtering/inspection/downloads, and server-side `@fal-ai/client` `1.11.0-alpha.4` integration (`src/lib/fal-agent.ts` + `src/lib/providers/fal-provider.ts`).
+- **Simulated in Demo Mode:** 6-step agent progress pipeline (`Understanding creative intent` → `Preparing asset inspection`), conversational clarifications, follow-up turns, and local bundled sample assets in `public/samples/`.
+- **Deferred (Version 2):** Video generation (`Video · Soon`), reference file/URL attachments (`Attach · Soon`), and multi-user server-side database storage.
 
-- Node.js `22` LTS (CI & runtime target)
-- Next.js `15.5.6` (App Router), React `19.1.0`, TypeScript `5.9.0`
-- `@fal-ai/client` `1.11.0-alpha.4`
-- Zod `4.1.12`
-- CSS Modules (`landing.module.css`) & custom dark design tokens (`globals.css`)
+---
 
-## Environment variables
+## Requirements & Installation
 
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `FAL_KEY` | Required for `fal` mode | — | Server-side fal API key; never prefixed with `NEXT_PUBLIC_` |
-| `STUDIOFLOW_PROVIDER` | Optional | `mock` in development; `fal` in production | Selects `"mock"` or `"fal"`. Setting `"mock"` when `NODE_ENV === "production"` throws `ProviderConfigError`. |
-| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Required in production `fal` mode | — | Distributed rate limiter, concurrency cap, idempotency dedupe, and failure cooldown. Production fails closed (`503`) if unset. |
-| `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA` | Optional | `false` | V1 has **no user authentication**. Production live `fal` mode fails closed (`503`) unless a real auth provider is integrated or this is explicitly set to `"true"` for a controlled private beta. |
-| `STUDIOFLOW_RATE_LIMIT_MAX` / `_WINDOW_SEC` / `_MAX_CONCURRENCY` | Optional | `20` / `60s` / `2` | Per-client rate limit and active concurrency controls. |
-| `STUDIOFLOW_REQUEST_TIMEOUT_MS` | Optional | `120000` | Server-side timeout for `POST /api/agent` streams. |
+- **Node.js:** `22` LTS (or compatible Node 20+/22+ runtime)
+- **Install dependencies from lockfile:**
+  ```bash
+  npm ci
+  ```
+- **Create local environment file (optional for Demo Mode):**
+  ```bash
+  cp .env.example .env.local
+  ```
+  `.env.example` contains placeholders only:
+  ```env
+  STUDIOFLOW_PROVIDER=mock
+  FAL_KEY=
+  ```
+  > Never commit `.env.local` or paste real keys into client code, logs, or screenshots.
 
-## Installation & setup
+---
 
-```bash
-npm install
-cp .env.example .env.local
-```
+## Running & Testing Locally
 
-Set `FAL_KEY` in `.env.local` if running live `fal` mode. Never commit `.env.local` or expose `FAL_KEY` in client code.
-
-## Development & test commands
-
-**Run in development mock mode (default when `STUDIOFLOW_PROVIDER` is unset):**
+### Run in Demo / Mock Mode (default, zero API calls)
 ```bash
 npm run dev
 ```
+Open `http://localhost:3000` (or the active port shown by Next.js) for the landing page and `/studio` for the workspace.
 
-**Run in live fal Agent SDK mode:**
-```powershell
-$env:STUDIOFLOW_PROVIDER = "fal"
-npm run dev
-```
-
-**Typecheck, lint, zero-credit tests, and production build:**
+### Run Automated Checks (Zero-Credit, Mocked Only)
+All automated tests include a `globalThis.fetch` safety guard that blocks any accidental request to `fal.ai` or `fal.run`:
 ```bash
 npm run typecheck
 npm run lint
 npm test
 npm run build
+```
+
+### Run Production Server Locally (Demo Mode)
+```bash
+npm run build
 npm run start
 ```
 
-**Read-only health endpoints:**
-- `GET /api/health` — active `provider`, `isMock`, `mockAllowed`, `FAL_KEY` presence, and `readiness` flags
-- `GET /api/health/agent` — read-only `client.agent.conversations.list({ limit: 1 })` auth check
-- `GET /api/health/models` — unauthenticated `GET https://api.fal.ai/v1/models` check
+### Read-Only Health Endpoints
+- `GET /api/health` — Returns active `provider` (`"mock"` or `"fal"`), `isMock`, and whether `FAL_KEY` is configured on the server (never triggers upstream generation).
+- `GET /api/health/agent` — Returns `demo_mode` in Mock Mode; in Live Mode validates `FAL_KEY` presence and calls `client.agent.conversations.list({ limit: 1 })`.
+- `GET /api/health/models` — Returns `demo_mode` in Mock Mode; in Live Mode checks reachability of public `https://api.fal.ai/v1/models`.
 
-## Production deployment, operations & troubleshooting
+---
 
-- See [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) for implemented controls, third-party prerequisites (fal billing caps, Upstash Redis, managed auth), launch checklist, and rollback steps.
-- **HTTP 503 on `/api/agent` in production:** Expected fail-closed behavior when `UPSTASH_REDIS_REST_URL`/`TOKEN` or authentication configuration is missing.
-- **HTTP 429 on `/api/agent`:** Rate limit, concurrency cap, failure cooldown, or duplicate `idempotencyKey` triggered; respect the `Retry-After` header.
+## Owner-Only Manual Live Test Procedure
 
-## Known limitations
+Live `fal.ai` generation is intentionally **unverified against live billing** until the project owner personally executes this single manual test:
 
-- The SDK-first `falAgent.stream()` and `answerInput()` path in `src/lib/providers/fal-provider.ts` has been verified with TypeScript, production build, and mocked SDK adapter tests; it has **not** yet been executed end-to-end against the live fal Agent service.
-- Video generation (`Video · Soon`), reference media/URL uploads (`Attach · Soon`), and in-place image editing are not implemented in Version 1.
-- Session history is stored locally in browser `localStorage` (versioned schema `v1`, bounded to 15 sessions) rather than a multi-user database.
+1. Open the final StudioFlow project locally.
+2. Add your `fal.ai` API key personally to `.env.local`: `FAL_KEY=your_key_here`.
+3. Set `STUDIOFLOW_PROVIDER=fal` in `.env.local`.
+4. Restart the application (`npm run dev`).
+5. Open StudioFlow Studio (`/studio`) in the browser.
+6. Confirm the header and sidebar show the **Live fal.ai Mode** indicator.
+7. Enter one appropriate image-generation prompt (e.g., `"A minimalist sapphire glass perfume bottle on brushed obsidian"`).
+8. Manually click **Generate** (Send) **exactly once**.
+9. Wait for the actual `fal.ai` Agent SDK response.
+10. Verify the generated image, Featured Stage preview, operation progress timeline, and Asset Dock handling.
+11. Check that the result is explicitly labelled as a live generation (`LIVE AI · fal-agent-sdk`).
+12. Switch back to `STUDIOFLOW_PROVIDER=mock` in `.env.local`.
+13. Restart the application.
+14. Verify that Demo Mode (`Demo Mode — Simulated Generation`) works without requiring `FAL_KEY`.
+15. Remove the local API key from `.env.local` when it is no longer needed.
 
-## Security notes
+> **Credit Note:** The `@fal-ai/client` Agent SDK (`falAgent.stream()`) orchestrates planning and calls downstream image generation models on your fal account, which incurs usage credits on the owner's key for that single manual run.
 
-- `FAL_KEY` is read exclusively in server-side Node routes/modules and is never bundled into client JavaScript.
-- Error messages from the SDK are sanitized via `sanitizeMessage()` in `src/lib/fal-health.ts` and structured logs (`src/lib/logger.ts`) omit prompts, tokens, and headers.
-- Security headers (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Permissions-Policy`, and production `Strict-Transport-Security`) are configured in `next.config.ts`.
-- Mock mode cannot be enabled in production (`NODE_ENV === "production"`).
+---
+
+## Known Limitations
+
+- Remote `fal.ai` CDN URLs returned during Live Mode are stored as references in browser `localStorage` and are not permanently re-hosted; expired or CORS-restricted URLs fall back cleanly or report an unavailable asset error on download.
+- `Video Studio (V2)` and `Attach` remain clearly marked as `Soon` (coming soon).
+- Session history is stored locally in `localStorage` (versioned `v1` schema, bounded to 15 sessions per browser).

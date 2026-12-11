@@ -68,21 +68,7 @@ export function getProviderSelection(): {
   const isProduction = process.env.NODE_ENV === "production";
   const raw = process.env.STUDIOFLOW_PROVIDER?.trim().toLowerCase();
 
-  if (isProduction) {
-    if (raw === "mock") {
-      throw new ProviderConfigError(
-        "Mock provider cannot be enabled in production. Unset STUDIOFLOW_PROVIDER or set it to 'fal'."
-      );
-    }
-    if (!raw || raw === "fal") {
-      return { mode: "fal", isProduction, mockAllowed: false };
-    }
-    throw new ProviderConfigError(
-      `Unsupported STUDIOFLOW_PROVIDER "${raw}". Expected "fal" in production.`
-    );
-  }
-
-  // In development/test, default to "mock" for fresh zero-spend setups.
+  // Mock / Demo Mode is ALWAYS the safe default unless STUDIOFLOW_PROVIDER=fal is explicitly set.
   if (!raw || raw === "mock") {
     return { mode: "mock", isProduction, mockAllowed: true };
   }
@@ -92,7 +78,7 @@ export function getProviderSelection(): {
   }
 
   throw new ProviderConfigError(
-    `Unsupported STUDIOFLOW_PROVIDER "${raw}". Expected "mock" or "fal" (mock is development only).`
+    `Unsupported STUDIOFLOW_PROVIDER "${raw}". Expected "mock" or "fal".`
   );
 }
 

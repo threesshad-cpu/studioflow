@@ -15,6 +15,7 @@ This document tracks the implemented hardening controls, external prerequisites,
   - Development: process-local `InMemoryRateLimiter` (dev/test only).
   - Production: `UpstashRateLimiter` over HTTPS REST (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`).
   - **Fail-closed:** In `NODE_ENV=production` with `fal` active, requests are rejected (`503`) if Upstash Redis is not configured.
+  - **Client IP trust boundary:** `resolveTrustedClientIp()` only reads `x-vercel-forwarded-for` when running on Vercel (`VERCEL=1` or `STUDIOFLOW_TRUST_PROXY_PLATFORM=vercel`), `cf-connecting-ip` when `STUDIOFLOW_TRUST_PROXY_PLATFORM=cloudflare` (under verified Cloudflare origin protection), or `x-real-ip` / rightmost `x-forwarded-for` when `STUDIOFLOW_TRUST_PROXY_HEADERS=true`. Without a verified proxy configuration, it falls back deterministically to `"untrusted-proxy-client"` in production rather than trusting spoofable headers.
 - **Production authentication guard (`src/app/api/agent/route.ts`):**
   - **No user authentication provider is integrated in V1** (`AUTHENTICATION_INTEGRATED = false`). StudioFlow does not treat environment variable presence or `localStorage` session IDs as authentication.
   - In `NODE_ENV=production` with `fal` active, `/api/agent` **fails closed (`503`)** unless `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` is explicitly opted in for a controlled private beta.

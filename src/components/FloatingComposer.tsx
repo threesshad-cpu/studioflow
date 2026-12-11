@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, KeyboardEvent } from "react";
+import { FormEvent, KeyboardEvent, type RefObject } from "react";
 import type { AspectRatioOption, OutputModeOption } from "@/types/studio";
 
 type FloatingComposerProps = {
@@ -10,6 +10,8 @@ type FloatingComposerProps = {
   isMockMode: boolean;
   aspectRatio: AspectRatioOption;
   outputMode: OutputModeOption;
+  variant?: "welcome" | "docked";
+  inputRef?: RefObject<HTMLTextAreaElement | null>;
   onChangePrompt: (value: string) => void;
   onChangeAspectRatio: (ratio: AspectRatioOption) => void;
   onChangeOutputMode: (mode: OutputModeOption) => void;
@@ -19,8 +21,7 @@ type FloatingComposerProps = {
 
 const RATIOS: AspectRatioOption[] = ["auto", "1:1", "16:9", "9:16"];
 const MODES: { id: OutputModeOption; label: string; disabled?: boolean }[] = [
-  { id: "auto", label: "Auto" },
-  { id: "image", label: "Image" },
+  { id: "image", label: "Image (V1)" },
   { id: "video", label: "Video · Soon", disabled: true },
 ];
 
@@ -31,6 +32,8 @@ export function FloatingComposer({
   isMockMode,
   aspectRatio,
   outputMode,
+  variant = "docked",
+  inputRef,
   onChangePrompt,
   onChangeAspectRatio,
   onChangeOutputMode,
@@ -50,8 +53,12 @@ export function FloatingComposer({
   }
 
   return (
-    <form className="floating-composer" onSubmit={handleFormSubmit}>
+    <form
+      className={`floating-composer ${variant === "welcome" ? "floating-composer-welcome" : ""}`}
+      onSubmit={handleFormSubmit}
+    >
       <textarea
+        ref={inputRef}
         className="composer-textarea"
         aria-label="Creative prompt"
         value={prompt}
@@ -60,9 +67,9 @@ export function FloatingComposer({
         placeholder={
           hasMessages
             ? "Describe a refinement, answer the agent, or start a new direction…"
-            : "Describe what you want to create…"
+            : "e.g. A futuristic glasshouse above the clouds at sunset…"
         }
-        rows={hasMessages ? 2 : 3}
+        rows={variant === "welcome" ? 2 : hasMessages ? 2 : 3}
       />
 
       <div className="composer-controls">
@@ -73,8 +80,8 @@ export function FloatingComposer({
             aria-label="Output mode"
             title={
               isMockMode
-                ? "Image-first V1 mode (Video planned for V2)"
-                : "Image-first V1 mode — fal Agent SDK orchestrates image generation"
+                ? "Image-first V1 workspace (Video planned for V2)"
+                : "Image-first V1 workspace — Agent SDK orchestrates image responses (Video planned for V2)"
             }
           >
             {MODES.map((m) => (
@@ -95,11 +102,7 @@ export function FloatingComposer({
             className="pill-group"
             role="group"
             aria-label="Aspect ratio"
-            title={
-              isMockMode
-                ? "UI preference only in mock mode"
-                : "Forwarded via fal.generation_settings_overrides.preferences.aspect_ratio"
-            }
+            title="Aspect ratio preference for Demo Mode simulated generation"
           >
             {RATIOS.map((r) => (
               <button
@@ -124,12 +127,6 @@ export function FloatingComposer({
             </svg>
             <span>Attach · Soon</span>
           </button>
-
-          <span className="composer-ui-note">
-            {isMockMode
-              ? "Mock mode · sample assets only"
-              : "fal Agent SDK · ratio preference supported"}
-          </span>
         </div>
 
         <div className="composer-actions">

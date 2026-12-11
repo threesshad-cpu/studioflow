@@ -1,73 +1,95 @@
+import { getProviderSelection, ProviderConfigError } from "@/lib/agent-provider";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const PUBLIC_MODELS_URL = "https://api.fal.ai/v1/models";
-
-type CatalogStatus = "available" | "unavailable" | "error";
-
 type PublicModelsHealthResponse = {
-  catalog_status: CatalogStatus;
-  httpStatus?: number;
+  catalog_status: "demo_mode" | "reachable" | "error";
   authentication_tested: false;
-  account_access_status: "not_tested";
-  scope: "public_model_catalog";
+  account_access_status: "disabled_demo_mode" | "unverified_public_catalog_only";
+  scope: "local_demo_catalog" | "public_catalog_only";
+  status_code?: number;
   message: string;
 };
 
 export async function GET() {
   try {
-    const response = await fetch(PUBLIC_MODELS_URL, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-      },
+    const selection = getProviderSelection();
+    if (selection.mode === "mock") {
+      const payload: PublicModelsHealthResponse = {
+        catalog_status: "demo_mode",
+        authentication_tested: false,
+        account_access_status: "disabled_demo_mode",
+        scope: "local_demo_catalog",
+        message:
+          "Demo Mode — Simulated Generation active. External fal model catalog requests are disabled.",
+      };
+      return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+    }
+  } catch (err) {
+    const message =
+      err instanceof ProviderConfigError
+        ? err.message
+        : err instanceof Error
+          ? err.message
+          : "Invalid provider configuration.";
+    return Response.json(
+      {
+        catalog_status: "error",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        message,
+      } satisfies PublicModelsHealthResponse,
+      { status: 500, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  try {
+    const res = await fetch("https://api.fal.ai/v1/models", {
       cache: "no-store",
       signal: AbortSignal.timeout(10_000),
     });
 
-    // Drain or cancel body without reading/exposing raw upstream payloads.
-    await response.body?.cancel().catch(() => undefined);
-
-    if (response.ok) {
-      const payload: PublicModelsHealthResponse = {
-        catalog_status: "available",
-        httpStatus: response.status,
-        authentication_tested: false,
-        account_access_status: "not_tested",
-        scope: "public_model_catalog",
-        message:
-          "Public fal model catalog is reachable (unauthenticated). This does not verify authenticated model API access or account status.",
-      };
-      return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+    if (!res.ok) {
+      return Response.json(
+        {
+          catalog_status: "error",
+          authentication_tested: false,
+          account_access_status: "unverified_public_catalog_only",
+          scope: "public_catalog_only",
+          status_code: res.status,
+          message: `Public fal model catalog returned HTTP ${res.status}.`,
+        } satisfies PublicModelsHealthResponse,
+        { status: 502, headers: { "Cache-Control": "no-store" } }
+      );
     }
 
-    const catalogStatus: CatalogStatus =
-      response.status === 404 || response.status === 405 || response.status === 501 || response.status === 503
-        ? "unavailable"
-        : "error";
-
-    const payload: PublicModelsHealthResponse = {
-      catalog_status: catalogStatus,
-      httpStatus: response.status,
-      authentication_tested: false,
-      account_access_status: "not_tested",
-      scope: "public_model_catalog",
-      message: `Public fal model catalog returned HTTP ${response.status}. Public catalog access does not verify authenticated model API access or account status.`,
-    };
-    return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
-  } catch (error) {
-    const isTimeout =
-      error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-
-    const payload: PublicModelsHealthResponse = {
-      catalog_status: "error",
-      authentication_tested: false,
-      account_access_status: "not_tested",
-      scope: "public_model_catalog",
-      message: isTimeout
-        ? "Public fal model catalog check timed out. Public catalog access does not verify authenticated model API access or account status."
-        : "Public fal model catalog check failed due to a network error. Public catalog access does not verify authenticated model API access or account status.",
-    };
-    return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+    return Response.json(
+      {
+        catalog_status: "reachable",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        status_code: res.status,
+        message:
+          "Public fal model catalog reachable. Key permissions and billing are only verified when running a live generation.",
+      } satisfies PublicModelsHealthResponse,
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    return Response.json(
+      {
+        catalog_status: "error",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Failed to reach public fal model catalog.",
+      } satisfies PublicModelsHealthResponse,
+      { status: 502, headers: { "Cache-Control": "no-store" } }
+    );
   }
 }

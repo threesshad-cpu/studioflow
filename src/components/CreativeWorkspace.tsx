@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AssetDock } from "@/components/AssetDock";
 import { CreativeThread } from "@/components/CreativeThread";
+import { FeaturedStage } from "@/components/FeaturedStage";
 import { FloatingComposer } from "@/components/FloatingComposer";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { SpatialHeader } from "@/components/SpatialHeader";
@@ -16,6 +17,7 @@ import {
   applySnapshotToMessages,
   deserializeSessions,
   extractSessionAssets,
+  markStreamIncomplete,
   MAX_STORED_SESSIONS,
   parseHealthPayload,
   saveSessionsToStorage,
@@ -59,15 +61,16 @@ export function CreativeWorkspace() {
   const [healthStatus, setHealthStatus] = useState<HealthState>("loading");
   const [healthMessage, setHealthMessage] = useState("Checking provider...");
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [dockOpen, setDockOpen] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const [dockOpen, setDockOpen] = useState(false);
   const [activeProject, setActiveProject] = useState("creative-agent");
   const [aspectRatio, setAspectRatio] = useState<AspectRatioOption>("auto");
-  const [outputMode, setOutputMode] = useState<OutputModeOption>("auto");
+  const [outputMode, setOutputMode] = useState<OutputModeOption>("image");
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [lightboxAsset, setLightboxAsset] = useState<AssetEntry | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const activeStreamAbortRef = useRef<AbortController | null>(null);
 
   // Abort any in-flight SSE stream on unmount
@@ -80,8 +83,10 @@ export function CreativeWorkspace() {
   // Safe client-only hydration for localStorage sessions & responsive panels
   useEffect(() => {
     if (typeof window !== "undefined") {
-      if (window.innerWidth < 1120) setDockOpen(false);
-      if (window.innerWidth < 820) setSidebarCollapsed(true);
+      const mqSidebar = window.matchMedia("(max-width: 1060px)");
+      const mqDock = window.matchMedia("(max-width: 1120px)");
+      if (mqDock.matches) setDockOpen(false);
+      setSidebarCollapsed(mqSidebar.matches);
 
       let storedRaw: string | null = null;
       try {
@@ -97,9 +102,26 @@ export function CreativeWorkspace() {
         setActiveSessionId(latest.id);
         setMessages(latest.messages);
         setConversation(latest.conversationId ?? null);
+        if (!mqDock.matches && extractSessionAssets(latest.messages).length > 0) {
+          setDockOpen(true);
+        }
       } else {
         setActiveSessionId(crypto.randomUUID());
       }
+
+      const onSidebarMq = (e: MediaQueryListEvent) => {
+        if (e.matches) setSidebarCollapsed(true);
+      };
+      const onDockMq = (e: MediaQueryListEvent) => {
+        if (e.matches) setDockOpen(false);
+      };
+      mqSidebar.addEventListener("change", onSidebarMq);
+      mqDock.addEventListener("change", onDockMq);
+      setHydrated(true);
+      return () => {
+        mqSidebar.removeEventListener("change", onSidebarMq);
+        mqDock.removeEventListener("change", onDockMq);
+      };
     }
     setHydrated(true);
   }, []);
@@ -181,11 +203,9 @@ export function CreativeWorkspace() {
       : healthStatus === "error" || runtimeProvider === "unknown"
         ? "Provider status unavailable"
         : runtimeProvider === "mock"
-          ? healthStatus === "configured"
-            ? "Mock active · key present"
-            : "Mock active · key missing"
+          ? "Mock Active · No External API"
           : healthStatus === "configured"
-            ? "fal Agent SDK ready"
+            ? "FAL key configured · Agent access unverified"
             : "API key missing";
 
   const sessionAssets = useMemo<AssetEntry[]>(
@@ -194,17 +214,28 @@ export function CreativeWorkspace() {
   );
 
   // Keep selectedAssetId synchronized with the latest asset in the active session
+  const prevAssetCountRef = useRef(0);
   useEffect(() => {
     if (sessionAssets.length === 0) {
+      prevAssetCountRef.current = 0;
       setSelectedAssetId(null);
       return;
     }
+    if (
+      prevAssetCountRef.current === 0 &&
+      sessionAssets.length > 0 &&
+      typeof window !== "undefined" &&
+      window.innerWidth >= 1120
+    ) {
+      setDockOpen(true);
+    }
+    prevAssetCountRef.current = sessionAssets.length;
     if (!selectedAssetId || !sessionAssets.some((a) => a.id === selectedAssetId)) {
       setSelectedAssetId(sessionAssets[sessionAssets.length - 1].id);
     }
   }, [sessionAssets, selectedAssetId]);
 
-  async function consumeStream(response: Response, assistantId: string) {
+  async function consumeStream(response: Response, assistantId: string, fallbackPrompt?: string) {
     if (!response.ok || !response.body) {
       const data = await response.json().catch(() => ({}));
       throw new Error(data.error || "Could not start the agent.");
@@ -213,6 +244,8 @@ export function CreativeWorkspace() {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let receivedTerminalEvent = false;
+    let waitingForInput = false;
 
     while (true) {
       const { value: chunk, done } = await reader.read();
@@ -245,19 +278,30 @@ export function CreativeWorkspace() {
           if (typeof data?.conversation_id === "string" && data.conversation_id) {
             setConversation(data.conversation_id);
           }
+          waitingForInput = data?.phase === "waiting_for_input";
           if (typeof data?.error === "string") {
             setNotice(data.error);
           } else if (data?.error) {
             setNotice("The agent reported an error.");
           }
+          if (
+            fallbackPrompt &&
+            (data?.status === "failed" || data?.status === "incomplete" || data?.status === "cancelled")
+          ) {
+            setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+          }
           setMessages((current) => applySnapshotToMessages(current, assistantId, data).messages);
         }
         if (event === "failure") {
+          receivedTerminalEvent = true;
           const errMsg =
             typeof data.error === "string" && data.error
               ? data.error
               : "The agent request failed.";
           setNotice(errMsg);
+          if (fallbackPrompt) {
+            setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+          }
           setMessages((current) =>
             current.map((message) =>
               message.id === assistantId
@@ -267,6 +311,7 @@ export function CreativeWorkspace() {
           );
         }
         if (event === "done") {
+          receivedTerminalEvent = true;
           setMessages((current) =>
             current.map((message) =>
               message.id === assistantId ? { ...message, pending: false } : message
@@ -274,6 +319,16 @@ export function CreativeWorkspace() {
           );
         }
       }
+    }
+
+    if (!receivedTerminalEvent && !waitingForInput) {
+      const incompleteMsg = "Stream ended unexpectedly before completion. Please try again.";
+      setNotice(incompleteMsg);
+      if (fallbackPrompt) {
+        setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+      }
+      setMessages((current) => markStreamIncomplete(current, assistantId, incompleteMsg));
+      return;
     }
 
     setMessages((current) =>
@@ -309,17 +364,25 @@ export function CreativeWorkspace() {
         id: assistantId,
         role: "assistant",
         text:
-          runtimeProvider === "mock"
-            ? "Connecting to local development mock…"
-            : "Connecting to fal Agent SDK…",
+          runtimeProvider === "fal"
+            ? "Connecting to fal Agent SDK…"
+            : "Starting Demo Mode — Simulated Generation…",
         status: "queued",
         pending: true,
-        isMock: runtimeProvider === "mock" ? true : runtimeProvider === "fal" ? false : undefined,
+        isMock:
+          runtimeProvider === "mock"
+            ? true
+            : runtimeProvider === "fal"
+              ? false
+              : undefined,
         provider: optimisticProvider,
         model: runtimeProvider === "fal" ? "fal-agent-sdk" : undefined,
         prompt: clean,
       },
     ]);
+    requestAnimationFrame(() =>
+      scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" })
+    );
 
     try {
       const response = await fetch("/api/agent", {
@@ -334,13 +397,14 @@ export function CreativeWorkspace() {
           idempotencyKey,
         }),
       });
-      await consumeStream(response, assistantId);
+      await consumeStream(response, assistantId, clean);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
       }
       const message = error instanceof Error ? error.message : "Something went wrong.";
       setNotice(message);
+      setPrompt((curr) => (curr.trim() ? curr : clean));
       setMessages((current) =>
         current.map((item) =>
           item.id === assistantId
@@ -426,6 +490,10 @@ export function CreativeWorkspace() {
     setSelectedAssetId(null);
     setNotice("");
     setPrompt("");
+    if (typeof window !== "undefined" && window.innerWidth <= 1060) {
+      setSidebarCollapsed(true);
+    }
+    requestAnimationFrame(() => composerInputRef.current?.focus());
   }
 
   function handleSelectSession(sessionId: string) {
@@ -437,6 +505,9 @@ export function CreativeWorkspace() {
     setConversation(found.conversationId ?? null);
     setSelectedAssetId(null);
     setNotice("");
+    if (typeof window !== "undefined" && window.innerWidth <= 1060) {
+      setSidebarCollapsed(true);
+    }
   }
 
   function handleDeleteSession(sessionId: string) {
@@ -453,25 +524,69 @@ export function CreativeWorkspace() {
     }
   }
 
+  function populatePromptAndFocus(nextPrompt: string) {
+    setPrompt(nextPrompt);
+    requestAnimationFrame(() => {
+      composerInputRef.current?.focus();
+    });
+  }
+
   function handleReuseAsset(asset: AssetEntry) {
     if (asset.prompt) {
-      setPrompt(asset.prompt);
+      populatePromptAndFocus(asset.prompt);
       return;
     }
     const label = asset.media.mime?.startsWith("video/") ? "video" : "image";
-    setPrompt(`Create a new ${label} variation with refined lighting and composition`);
+    populatePromptAndFocus(`Create a new ${label} variation with refined lighting and composition`);
   }
 
   const activeTitle = deriveSessionTitle(messages);
+  const hasMessages = messages.length > 0;
+
+  const composerElement = (
+    <FloatingComposer
+      prompt={prompt}
+      busy={busy}
+      hasMessages={hasMessages}
+      isMockMode={isMockRuntime}
+      aspectRatio={aspectRatio}
+      outputMode={outputMode}
+      variant={hasMessages ? "docked" : "welcome"}
+      inputRef={composerInputRef}
+      onChangePrompt={setPrompt}
+      onChangeAspectRatio={setAspectRatio}
+      onChangeOutputMode={setOutputMode}
+      onClearPrompt={() => setPrompt("")}
+      onSubmit={() => void submitPrompt(prompt)}
+    />
+  );
 
   return (
     <main className="spatial-shell">
       <div className="spatial-grid-backdrop" aria-hidden="true" />
+      <div className="spatial-aurora-wave" aria-hidden="true" />
+
+      {(!sidebarCollapsed || dockOpen) && (
+        <div
+          className="mobile-panel-backdrop"
+          aria-hidden="true"
+          onClick={() => {
+            if (typeof window !== "undefined" && window.innerWidth <= 1060) {
+              setSidebarCollapsed(true);
+            }
+            if (typeof window !== "undefined" && window.innerWidth < 1120) {
+              setDockOpen(false);
+            }
+          }}
+        />
+      )}
 
       <SessionSidebar
         collapsed={sidebarCollapsed}
         busy={busy}
         isMockMode={isMockRuntime}
+        dockOpen={dockOpen}
+        assetCount={sessionAssets.length}
         sessions={sessions}
         activeSessionId={activeSessionId}
         activeProject={activeProject}
@@ -479,7 +594,31 @@ export function CreativeWorkspace() {
         onNewCreation={handleNewCreation}
         onSelectSession={handleSelectSession}
         onDeleteSession={handleDeleteSession}
-        onApplySkill={(text) => setPrompt(text)}
+        onApplySkill={(text) => {
+          if (typeof window !== "undefined" && window.innerWidth <= 1060) {
+            setSidebarCollapsed(true);
+          }
+          populatePromptAndFocus(text);
+        }}
+        onToggleDock={() => setDockOpen((o) => !o)}
+        onOpenGallery={() => {
+          const target =
+            sessionAssets.find((a) => a.id === selectedAssetId) ??
+            sessionAssets[sessionAssets.length - 1];
+          if (target) {
+            setSelectedAssetId(target.id);
+            setLightboxAsset(target);
+          } else {
+            setDockOpen(true);
+            setNotice("No demo assets in this session yet — submit a prompt to generate one.");
+          }
+        }}
+        onFocusThread={() => {
+          if (typeof window !== "undefined" && window.innerWidth <= 1060) {
+            setSidebarCollapsed(true);
+          }
+          requestAnimationFrame(() => composerInputRef.current?.focus());
+        }}
         onToggleCollapse={() => setSidebarCollapsed(true)}
       />
 
@@ -498,42 +637,114 @@ export function CreativeWorkspace() {
           onToggleDock={() => setDockOpen((o) => !o)}
         />
 
-        <CreativeThread
-          messages={messages}
-          busy={busy}
-          notice={notice}
-          selectedAssetId={selectedAssetId}
-          scrollRef={scrollRef}
-          onSelectInspiration={(text) => setPrompt(text)}
-          onSubmitClarification={(aId, rId, reqId, ans) =>
-            void submitClarification(aId, rId, reqId, ans)
-          }
-          onSelectAsset={(asset) => setSelectedAssetId(asset.id)}
-          onInspectAsset={(asset) => {
-            setSelectedAssetId(asset.id);
-            setLightboxAsset(asset);
-          }}
-          onReuseAsset={handleReuseAsset}
-        />
-
-        <div className="composer-dock">
-          <FloatingComposer
-            prompt={prompt}
+        {!hasMessages ? (
+          <CreativeThread
+            messages={messages}
             busy={busy}
-            hasMessages={messages.length > 0}
-            isMockMode={isMockRuntime}
-            aspectRatio={aspectRatio}
-            outputMode={outputMode}
-            onChangePrompt={setPrompt}
-            onChangeAspectRatio={setAspectRatio}
-            onChangeOutputMode={setOutputMode}
-            onClearPrompt={() => setPrompt("")}
-            onSubmit={() => void submitPrompt(prompt)}
+            notice={notice}
+            selectedAssetId={selectedAssetId}
+            scrollRef={scrollRef}
+            welcomeComposer={composerElement}
+            onSelectInspiration={(text) => populatePromptAndFocus(text)}
+            onSubmitClarification={(aId, rId, reqId, ans) =>
+              void submitClarification(aId, rId, reqId, ans)
+            }
+            onSelectAsset={(asset) => setSelectedAssetId(asset.id)}
+            onInspectAsset={(asset) => {
+              setSelectedAssetId(asset.id);
+              setLightboxAsset(asset);
+            }}
+            onReuseAsset={handleReuseAsset}
+            onRetryPrompt={(text) => void submitPrompt(text)}
           />
-          <footer className="footer-note">
-            StudioFlow may make mistakes. Review generated results before using them.
-          </footer>
-        </div>
+        ) : (
+          <>
+            <div className={`studio-active-body ${sessionAssets.length > 0 ? "has-featured" : ""}`}>
+              <div className="studio-thread-column">
+                <CreativeThread
+                  messages={messages}
+                  busy={busy}
+                  notice={notice}
+                  selectedAssetId={selectedAssetId}
+                  hasFeaturedStage={sessionAssets.length > 0}
+                  scrollRef={scrollRef}
+                  onSelectInspiration={(text) => populatePromptAndFocus(text)}
+                  onSubmitClarification={(aId, rId, reqId, ans) =>
+                    void submitClarification(aId, rId, reqId, ans)
+                  }
+                  onSelectAsset={(asset) => setSelectedAssetId(asset.id)}
+                  onInspectAsset={(asset) => {
+                    setSelectedAssetId(asset.id);
+                    setLightboxAsset(asset);
+                  }}
+                  onReuseAsset={handleReuseAsset}
+                  onRetryPrompt={(text) => void submitPrompt(text)}
+                />
+              </div>
+
+              {sessionAssets.length > 0 && (
+                <FeaturedStage
+                  assets={sessionAssets}
+                  selectedAssetId={selectedAssetId}
+                  busy={busy}
+                  onSelectAsset={(asset) => setSelectedAssetId(asset.id)}
+                  onInspectAsset={(asset) => {
+                    setSelectedAssetId(asset.id);
+                    setLightboxAsset(asset);
+                  }}
+                  onReuseAsset={handleReuseAsset}
+                  onRegenerate={(asset) => {
+                    if (asset.prompt) {
+                      void submitPrompt(asset.prompt);
+                    }
+                  }}
+                />
+              )}
+            </div>
+
+            <div className="composer-dock">
+              {composerElement}
+              <footer className="footer-note">
+                {isMockRuntime
+                  ? "StudioFlow may make mistakes. Review simulated demo results before using them."
+                  : "StudioFlow may make mistakes. Review generated results before using them."}
+              </footer>
+            </div>
+          </>
+        )}
+
+        <nav className="mobile-studio-tabs" aria-label="Studio workspace views">
+          <button
+            type="button"
+            className={`mobile-studio-tab ${sidebarCollapsed && !dockOpen ? "active" : ""}`}
+            onClick={() => {
+              setSidebarCollapsed(true);
+              setDockOpen(false);
+            }}
+          >
+            Chat
+          </button>
+          <button
+            type="button"
+            className={`mobile-studio-tab ${dockOpen ? "active" : ""}`}
+            onClick={() => {
+              setSidebarCollapsed(true);
+              setDockOpen((o) => !o);
+            }}
+          >
+            Assets ({sessionAssets.length})
+          </button>
+          <button
+            type="button"
+            className={`mobile-studio-tab ${!sidebarCollapsed ? "active" : ""}`}
+            onClick={() => {
+              setDockOpen(false);
+              setSidebarCollapsed((c) => !c);
+            }}
+          >
+            History
+          </button>
+        </nav>
       </section>
 
       <AssetDock
@@ -547,9 +758,22 @@ export function CreativeWorkspace() {
           setLightboxAsset(asset);
         }}
         onReuseAsset={handleReuseAsset}
+        onNewCreation={handleNewCreation}
       />
 
-      <MediaLightbox asset={lightboxAsset} onClose={() => setLightboxAsset(null)} />
+      <MediaLightbox
+        asset={lightboxAsset}
+        assets={sessionAssets}
+        onSelectAsset={(asset) => {
+          setSelectedAssetId(asset.id);
+          setLightboxAsset(asset);
+        }}
+        onReuseAsset={(asset) => {
+          handleReuseAsset(asset);
+          setLightboxAsset(null);
+        }}
+        onClose={() => setLightboxAsset(null)}
+      />
     </main>
   );
 }

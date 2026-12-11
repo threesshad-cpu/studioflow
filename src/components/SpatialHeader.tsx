@@ -33,14 +33,14 @@ export function SpatialHeader({
     runtimeProvider === "fal"
       ? {
           className: "live-pill",
-          label: "LIVE AI · FAL",
-          title: "Live fal Agent SDK mode: prompts are orchestrated by @fal-ai/client agent.stream().",
+          label: "Live fal.ai Mode",
+          title: "Live fal.ai Mode: requests run via the server-side @fal-ai/client Agent SDK.",
         }
       : runtimeProvider === "mock"
         ? {
             className: "mock-pill",
-            label: "DEV MOCK · SAMPLE ASSETS ONLY",
-            title: "Development mock mode is active: sample assets are displayed instead of live AI generations.",
+            label: "Demo Mode — Simulated Generation",
+            title: "Demo Mode — Simulated Generation: local demo assets are used with zero external AI calls.",
           }
         : healthStatus === "error"
           ? {

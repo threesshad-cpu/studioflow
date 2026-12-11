@@ -10,7 +10,7 @@ const cspDirectives = [
   "img-src 'self' data: blob: https:",
   "media-src 'self' data: blob: https:",
   "font-src 'self' data: https:",
-  "connect-src 'self' https://fal.run https://*.fal.ai",
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",

@@ -117,18 +117,24 @@ export function applySnapshotToMessages(
 ): { messages: Message[]; conversationId?: string; errorText?: string } {
   const snapshot = normalizeSnapshot(rawSnapshot);
 
-  const errorText = snapshot.error
+  const rawErrorText = snapshot.error
     ? typeof snapshot.error === "string"
       ? snapshot.error
       : "The agent reported an error."
     : undefined;
 
   const waitingForInput = snapshot.phase === "waiting_for_input";
-  const isTerminal =
-    snapshot.status === "completed" ||
+  const isFailureStatus =
     snapshot.status === "failed" ||
     snapshot.status === "incomplete" ||
     snapshot.status === "cancelled";
+  const isTerminal = snapshot.status === "completed" || isFailureStatus;
+
+  const errorText =
+    rawErrorText ??
+    (isFailureStatus
+      ? `The agent run ended with status "${snapshot.status}". Please try again.`
+      : undefined);
 
   const messages = current.map((message) => {
     if (message.id !== assistantId) return message;
@@ -234,6 +240,26 @@ export function extractSessionAssets(messages: Message[]): AssetEntry[] {
 }
 
 export const SESSION_SCHEMA_VERSION = 1;
+
+export function markStreamIncomplete(
+  current: Message[],
+  assistantId: string,
+  reason = "Stream ended unexpectedly before completion. Please try again."
+): Message[] {
+  return current.map((message) =>
+    message.id === assistantId
+      ? {
+          ...message,
+          pending: false,
+          status:
+            message.status === "failed" || message.status === "cancelled"
+              ? message.status
+              : "incomplete",
+          errorText: message.errorText ?? reason,
+        }
+      : message
+  );
+}
 export const MAX_STORED_SESSIONS = 15;
 export const MAX_MESSAGES_PER_SESSION = 60;
 
@@ -314,4 +340,65 @@ export function deserializeSessions(raw: string | null): SessionRecord[] {
     return [];
   }
 }
+
+export function inferAssetFilename(url: string, fallbackName = "studioflow-asset.jpg"): string {
+  try {
+    const clean = url.split("?")[0]?.split("#")[0] ?? "";
+    const last = clean.split("/").pop()?.trim();
+    if (last && /\.[a-z0-9]{2,5}$/i.test(last)) return last;
+  } catch {
+    // ignore URL parse error
+  }
+  return fallbackName;
+}
+
+export async function downloadMediaAsset(
+  url: string,
+  fallbackName?: string
+): Promise<{ ok: boolean; mode: "blob" | "opened" | "error"; message?: string }> {
+  if (!url || typeof document === "undefined") {
+    return { ok: false, mode: "error", message: "No asset URL available." };
+  }
+
+  const filename = inferAssetFilename(url, fallbackName);
+  const triggerAnchor = (href: string) => {
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = filename;
+    link.rel = "noopener noreferrer";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  if (url.startsWith("/") || url.startsWith("data:") || url.startsWith("blob:")) {
+    triggerAnchor(url);
+    return { ok: true, mode: "blob" };
+  }
+
+  try {
+    const res = await fetch(url, { mode: "cors" });
+    if (!res.ok) {
+      return {
+        ok: false,
+        mode: "error",
+        message: `Asset download failed (HTTP ${res.status}). The remote URL may have expired.`,
+      };
+    }
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    triggerAnchor(objectUrl);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    return { ok: true, mode: "blob" };
+  } catch {
+    // Cross-origin CDN may disallow CORS fetch; open in a new tab as a safe fallback.
+    window.open(url, "_blank", "noopener,noreferrer");
+    return {
+      ok: true,
+      mode: "opened",
+      message: "Opened asset in a new tab because direct cross-origin download was blocked.",
+    };
+  }
+}
+
 

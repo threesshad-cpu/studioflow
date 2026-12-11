@@ -115,7 +115,7 @@ export function getArtifactAssetId(
   url: string
 ): string {
   const explicitId = typeof artifact.id === "string" && artifact.id.trim() ? artifact.id.trim() : null;
-  return explicitId ? `${explicitId}:${url}` : `${messageId}-${index}-${url}`;
+  return explicitId ? `${messageId}:${explicitId}:${url}` : `${messageId}-${index}-${url}`;
 }
 
 export function collectMediaUrls(value: unknown, found: MediaItem[] = []): MediaItem[] {

@@ -1,12 +1,15 @@
 "use client";
 
 import Link from "next/link";
+import { useRef } from "react";
 import type { SessionRecord } from "@/types/studio";
 
 type SessionSidebarProps = {
   collapsed: boolean;
   busy: boolean;
   isMockMode: boolean;
+  dockOpen: boolean;
+  assetCount: number;
   sessions: SessionRecord[];
   activeSessionId: string;
   activeProject: string;
@@ -15,6 +18,9 @@ type SessionSidebarProps = {
   onSelectSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onApplySkill: (promptText: string) => void;
+  onToggleDock: () => void;
+  onOpenGallery: () => void;
+  onFocusThread: () => void;
   onToggleCollapse: () => void;
 };
 
@@ -48,6 +54,8 @@ export function SessionSidebar({
   collapsed,
   busy,
   isMockMode,
+  dockOpen,
+  assetCount,
   sessions,
   activeSessionId,
   activeProject,
@@ -56,8 +64,13 @@ export function SessionSidebar({
   onSelectSession,
   onDeleteSession,
   onApplySkill,
+  onToggleDock,
+  onOpenGallery,
+  onFocusThread,
   onToggleCollapse,
 }: SessionSidebarProps) {
+  const historyRef = useRef<HTMLDivElement>(null);
+
   return (
     <aside
       className={`spatial-sidebar ${collapsed ? "collapsed" : ""}`}
@@ -70,7 +83,7 @@ export function SessionSidebar({
               <path d="M12 2L15.2 8.8L22 12L15.2 15.2L12 22L8.8 15.2L2 12L8.8 8.8L12 2Z" />
             </svg>
           </span>
-          <span>studioflow</span>
+          <span>StudioFlow</span>
         </Link>
         <button
           type="button"
@@ -96,8 +109,60 @@ export function SessionSidebar({
           <line x1="12" y1="5" x2="12" y2="19" />
           <line x1="5" y1="12" x2="19" y2="12" />
         </svg>
-        <span>New creation</span>
+        <span>New Session</span>
       </button>
+
+      <div className="sidebar-scroll">
+      <div className="rail-section">
+        <div className="rail-label">Studio</div>
+        <div className="rail-list">
+          <button
+            type="button"
+            className="rail-item active"
+            onClick={onFocusThread}
+          >
+            <span className="rail-item-main">
+              <span aria-hidden="true">✦</span>
+              <span className="rail-item-title">Creative Thread</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${dockOpen ? "active" : ""}`}
+            onClick={onToggleDock}
+          >
+            <span className="rail-item-main">
+              <span aria-hidden="true">▧</span>
+              <span className="rail-item-title">Asset Dock</span>
+            </span>
+            {assetCount > 0 && <span className="rail-item-meta">{assetCount}</span>}
+          </button>
+          <button
+            type="button"
+            className="rail-item"
+            disabled={assetCount === 0}
+            style={assetCount === 0 ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+            title={assetCount === 0 ? "Generate or load an asset to inspect in Gallery" : "Open Gallery preview"}
+            onClick={onOpenGallery}
+          >
+            <span className="rail-item-main">
+              <span aria-hidden="true">▤</span>
+              <span className="rail-item-title">Gallery</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="rail-item"
+            onClick={() => historyRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })}
+          >
+            <span className="rail-item-main">
+              <span aria-hidden="true">◷</span>
+              <span className="rail-item-title">History</span>
+            </span>
+            {sessions.length > 0 && <span className="rail-item-meta">{sessions.length}</span>}
+          </button>
+        </div>
+      </div>
 
       <div className="rail-section">
         <div className="rail-label">Workspace</div>
@@ -124,7 +189,7 @@ export function SessionSidebar({
         </div>
       </div>
 
-      <div className="rail-section">
+      <div className="rail-section" ref={historyRef}>
         <div className="rail-label">Recent sessions</div>
         <div className="rail-list">
           {sessions.length === 0 ? (
@@ -184,14 +249,19 @@ export function SessionSidebar({
           ))}
         </div>
       </div>
+      </div>
 
       <div className="sidebar-footer">
         <div className="workspace-avatar" aria-hidden="true">
-          S
+          {isMockMode ? "D" : "N"}
         </div>
         <div className="workspace-meta">
-          <strong>Personal workspace</strong>
-          <small>{isMockMode ? "Dev mock mode (zero spend)" : "fal Agent SDK (alpha)"}</small>
+          <strong>{isMockMode ? "Demo Mode — Simulated Generation" : "Live fal.ai Mode"}</strong>
+          <small>
+            {isMockMode
+              ? "Local demo assets · Zero API calls"
+              : "Server-side @fal-ai/client · Credits apply"}
+          </small>
         </div>
       </div>
     </aside>

@@ -75,8 +75,8 @@ export function toAgentSnapshot(
 }
 
 async function defaultGetAgent(): Promise<AgentLike> {
-  const { falAgent } = await import("@/lib/fal-agent");
-  return falAgent;
+  const { getFalAgent } = await import("@/lib/fal-agent");
+  return getFalAgent();
 }
 
 export function createFalProvider(
@@ -127,13 +127,16 @@ export function createFalProvider(
           ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
         }
       );
-      yield toAgentSnapshot(accepted, undefined, conversation);
+      if (accepted) {
+        yield toAgentSnapshot(accepted, undefined, conversation);
+      }
 
       if (
-        accepted.status !== "completed" &&
-        accepted.status !== "failed" &&
-        accepted.status !== "cancelled" &&
-        accepted.status !== "incomplete"
+        !accepted ||
+        (accepted.status !== "completed" &&
+          accepted.status !== "failed" &&
+          accepted.status !== "cancelled" &&
+          accepted.status !== "incomplete")
       ) {
         for await (const snapshot of agent.responses.stream(responseId, {
           signal,

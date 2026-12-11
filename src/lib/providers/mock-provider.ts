@@ -1,7 +1,13 @@
 import type { AgentAnswer } from "@fal-ai/client";
 import type { AgentProvider } from "@/lib/agent-provider";
 
-type AssetKey = "perfume" | "glasshouse" | "tokyo_video";
+type AssetKey =
+  | "perfume"
+  | "glasshouse"
+  | "tokyo_video"
+  | "horizon"
+  | "sculpture"
+  | "synthesis";
 
 type MockContext = {
   prompt: string;
@@ -40,6 +46,15 @@ function resolveAssetKey(prompt: string, fallback: AssetKey = "perfume"): AssetK
   if (/(video|drive|car|tokyo|motion|clip|film|animate|webm|mp4)/.test(lower)) {
     return "tokyo_video";
   }
+  if (/(aurora|horizon|panda|forest|mountain|valley|water|pool|nature)/.test(lower)) {
+    return "horizon";
+  }
+  if (/(sculpture|kinetic|obsidian|vessel|gallery)/.test(lower)) {
+    return "sculpture";
+  }
+  if (/(crystal|prism|synthesis|energy|nebula|pavilion)/.test(lower)) {
+    return "synthesis";
+  }
   if (/(glasshouse|cloud|dreamy|editorial|landscape|architecture)/.test(lower)) {
     return "glasshouse";
   }
@@ -50,6 +65,57 @@ function resolveAssetKey(prompt: string, fallback: AssetKey = "perfume"): AssetK
 }
 
 function buildSampleArtifact(assetKey: AssetKey) {
+  if (assetKey === "horizon") {
+    return {
+      id: "mock_art_horizon",
+      type: "fal.artifact",
+      kind: "media",
+      media_type: "image",
+      is_mock: true,
+      label: "Demo Sample — Simulated Generation",
+      files: [
+        {
+          role: "primary",
+          url: "/images/stages/inspect-chrono-horizon.jpg",
+          mime_type: "image/jpeg",
+        },
+      ],
+    };
+  }
+  if (assetKey === "sculpture") {
+    return {
+      id: "mock_art_sculpture",
+      type: "fal.artifact",
+      kind: "media",
+      media_type: "image",
+      is_mock: true,
+      label: "Demo Sample — Simulated Generation",
+      files: [
+        {
+          role: "primary",
+          url: "/images/stages/inspect-nebula-sculpture.jpg",
+          mime_type: "image/jpeg",
+        },
+      ],
+    };
+  }
+  if (assetKey === "synthesis") {
+    return {
+      id: "mock_art_synthesis",
+      type: "fal.artifact",
+      kind: "media",
+      media_type: "image",
+      is_mock: true,
+      label: "Demo Sample — Simulated Generation",
+      files: [
+        {
+          role: "primary",
+          url: "/images/stages/generate-synthesis.jpg",
+          mime_type: "image/jpeg",
+        },
+      ],
+    };
+  }
   if (assetKey === "tokyo_video") {
     return {
       id: "mock_art_video",
@@ -57,7 +123,7 @@ function buildSampleArtifact(assetKey: AssetKey) {
       kind: "media",
       media_type: "video",
       is_mock: true,
-      label: "Development Mock Sample — Not a real AI generation",
+      label: "Demo Sample — Simulated Generation",
       files: [
         {
           role: "primary",
@@ -75,7 +141,7 @@ function buildSampleArtifact(assetKey: AssetKey) {
       kind: "media",
       media_type: "image",
       is_mock: true,
-      label: "Development Mock Sample — Not a real AI generation",
+      label: "Demo Sample — Simulated Generation",
       files: [
         {
           role: "primary",
@@ -124,10 +190,6 @@ function formatAnswerSummary(answer: AgentAnswer): string {
 }
 
 export function createMockProvider(): AgentProvider {
-  if (process.env.NODE_ENV === "production") {
-    throw new Error("Mock provider is strictly disabled in production.");
-  }
-
   return {
     mode: "mock",
 
@@ -217,7 +279,7 @@ export function createMockProvider(): AgentProvider {
           id: responseId,
           status: "in_progress",
           output_text:
-            "[Development Mock — Not a real AI generation] Before I select a local sample asset, please clarify your preferred direction:",
+            "Demo Mode — Simulated Generation: I can shape that into a cinematic architectural image. Let's refine the visual direction:",
           artifacts: [],
           pending_inputs: [
             {
@@ -225,28 +287,46 @@ export function createMockProvider(): AgentProvider {
               type: "fal.input_request",
               status: "pending",
               kind: "clarification",
-              prompt: "Choose the creative format and mood for this mock run:",
+              prompt: "Select your preferred creative direction for this simulated preview:",
               questions: [
                 {
-                  id: "q_format",
-                  text: "Which output format would you like to preview?",
+                  id: "q_mood",
+                  text: "Mood & Atmosphere",
                   multiple: false,
                   allow_text: true,
                   options: [
                     {
-                      id: "product_image",
-                      label: "Product still (SVG)",
-                      description: "Studio-lit cobalt perfume bottle sample",
+                      id: "cinematic",
+                      label: "Cinematic",
+                      description: "Dramatic rim contrast & atmospheric depth",
                     },
                     {
-                      id: "editorial_image",
-                      label: "Editorial scene (SVG)",
-                      description: "Dreamy glasshouse in the clouds sample",
+                      id: "editorial",
+                      label: "Calm Editorial",
+                      description: "Soft architectural poise & balanced highlights",
                     },
                     {
-                      id: "motion_video",
-                      label: "Motion clip (WebM)",
-                      description: "Local 2-second neon drive sample video",
+                      id: "moody",
+                      label: "Sapphire Night",
+                      description: "Deep obsidian reflections & electric cyan",
+                    },
+                  ],
+                },
+                {
+                  id: "q_lighting",
+                  text: "Lighting & Style",
+                  multiple: false,
+                  allow_text: false,
+                  options: [
+                    {
+                      id: "golden_hour",
+                      label: "Golden Hour · Photorealistic",
+                      description: "Warm twilight sky over clouds (Glasshouse demo)",
+                    },
+                    {
+                      id: "studio_rim",
+                      label: "Studio Rim · Photorealistic",
+                      description: "Crisp dark-pedestal product lighting (Perfume demo)",
                     },
                   ],
                 },
@@ -255,13 +335,13 @@ export function createMockProvider(): AgentProvider {
           ],
           operations: [
             {
-              id: "mock_op_plan",
-              name: "Analyze creative brief",
+              id: "mock_op_1",
+              name: "Understanding creative intent",
               kind: "planning",
               status: "completed",
               completed: 1,
-              total: 2,
-              message: "Waiting for clarification",
+              total: 6,
+              message: "Waiting for visual direction clarification",
             },
           ],
           error: null,
@@ -278,26 +358,42 @@ export function createMockProvider(): AgentProvider {
         id: responseId,
         status: "in_progress",
         output_text:
-          "[Development Mock — Not a real AI generation] Simulating streaming generation…",
+          "Demo Mode — Simulated Generation: Preparing composition and simulating image generation…",
         artifacts: [],
         pending_inputs: [],
         operations: [
           {
-            id: "mock_op_plan",
-            name: "Analyze creative brief",
+            id: "mock_op_1",
+            name: "Understanding creative intent",
             kind: "planning",
             status: "completed",
             completed: 1,
-            total: 2,
+            total: 6,
           },
           {
-            id: "mock_op_render",
-            name: "Load local sample asset",
+            id: "mock_op_2",
+            name: "Refining visual direction",
+            kind: "planning",
+            status: "completed",
+            completed: 2,
+            total: 6,
+          },
+          {
+            id: "mock_op_3",
+            name: "Preparing composition",
+            kind: "planning",
+            status: "completed",
+            completed: 3,
+            total: 6,
+          },
+          {
+            id: "mock_op_4",
+            name: "Simulating image generation",
             kind: "generation",
             status: "in_progress",
-            completed: 1,
-            total: 2,
-            message: "Simulating asset synthesis (zero fal spend)",
+            completed: 4,
+            total: 6,
+            message: "Simulating asset synthesis locally (zero external API calls)",
           },
         ],
         error: null,
@@ -321,8 +417,8 @@ export function createMockProvider(): AgentProvider {
       });
 
       const responseText = previous
-        ? `[Development Mock — Not a real AI generation]\n\nFollow-up refinement (turn ${turnCount}) applied on top of "${previous.lastPrompt}": "${input}".\n\nNote: In development mock mode, static local sample assets are returned instead of re-rendering pixels. Switch STUDIOFLOW_PROVIDER=fal with an active fal Agent account for live AI edits.`
-        : `[Development Mock — Not a real AI generation]\n\nHere is a local sample preview for: "${input}". Switch STUDIOFLOW_PROVIDER=fal with an active fal Agent account to run real generations.`;
+        ? `Demo Mode — Simulated Generation\n\nFollow-up refinement (turn ${turnCount}) applied on top of "${previous.lastPrompt}": "${input}".\n\nSimulated local demo preview delivered — zero external AI API calls were made.`
+        : `Demo Mode — Simulated Generation\n\nHere is a simulated local demo preview for: "${input}". Every output is clearly marked as a local demo asset with zero external AI calls.`;
 
       yield {
         id: responseId,
@@ -331,22 +427,19 @@ export function createMockProvider(): AgentProvider {
         artifacts: [artifact],
         pending_inputs: [],
         operations: [
+          { id: "mock_op_1", name: "Understanding creative intent", kind: "planning", status: "completed", completed: 1, total: 6 },
+          { id: "mock_op_2", name: "Refining visual direction", kind: "planning", status: "completed", completed: 2, total: 6 },
+          { id: "mock_op_3", name: "Preparing composition", kind: "planning", status: "completed", completed: 3, total: 6 },
+          { id: "mock_op_4", name: "Simulating image generation", kind: "generation", status: "completed", completed: 4, total: 6 },
+          { id: "mock_op_5", name: "Creating demo output", kind: "generation", status: "completed", completed: 5, total: 6 },
           {
-            id: "mock_op_plan",
-            name: "Analyze creative brief",
-            kind: "planning",
-            status: "completed",
-            completed: 2,
-            total: 2,
-          },
-          {
-            id: "mock_op_render",
-            name: "Load local sample asset",
+            id: "mock_op_6",
+            name: "Preparing asset inspection",
             kind: "generation",
             status: "completed",
-            completed: 2,
-            total: 2,
-            message: "Local sample ready",
+            completed: 6,
+            total: 6,
+            message: "Demo sample ready for inspection",
           },
         ],
         error: null,
@@ -368,18 +461,21 @@ export function createMockProvider(): AgentProvider {
       yield {
         id: responseId,
         status: "in_progress",
-        output_text: `[Development Mock — Not a real AI generation] Direction received (${summary}). Loading local sample…`,
+        output_text: `Demo Mode — Simulated Generation: Direction received (${summary}). Preparing simulated demo output…`,
         artifacts: [],
         pending_inputs: [],
         operations: [
+          { id: "mock_op_1", name: "Understanding creative intent", kind: "planning", status: "completed", completed: 1, total: 6 },
+          { id: "mock_op_2", name: "Refining visual direction", kind: "planning", status: "completed", completed: 2, total: 6 },
+          { id: "mock_op_3", name: "Preparing composition", kind: "planning", status: "completed", completed: 3, total: 6 },
           {
-            id: "mock_op_render",
-            name: "Load local sample asset",
+            id: "mock_op_4",
+            name: "Simulating image generation",
             kind: "generation",
             status: "in_progress",
-            completed: 1,
-            total: 2,
-            message: "Applying selected direction",
+            completed: 4,
+            total: 6,
+            message: "Applying selected direction locally",
           },
         ],
         error: null,
@@ -394,9 +490,9 @@ export function createMockProvider(): AgentProvider {
 
       const assetKey: AssetKey = summary.includes("motion_video")
         ? "tokyo_video"
-        : summary.includes("editorial_image")
+        : summary.includes("golden_hour") || summary.includes("editorial_image")
           ? "glasshouse"
-          : summary.includes("product_image")
+          : summary.includes("studio_rim") || summary.includes("product_image")
             ? "perfume"
             : resolveAssetKey(
                 `${ctx?.prompt ?? ""} ${summary}`,
@@ -415,18 +511,23 @@ export function createMockProvider(): AgentProvider {
       yield {
         id: responseId,
         status: "completed",
-        output_text: `[Development Mock — Not a real AI generation]\n\nDelivered local sample preview for "${ctx?.prompt ?? "your prompt"}" with selection: ${summary}. You can send a follow-up message to test conversation continuation.`,
+        output_text: `Demo Mode — Simulated Generation\n\nDelivered simulated local demo output for "${ctx?.prompt ?? "your prompt"}" with direction: ${summary}. You can inspect the asset, download it, or send a follow-up prompt.`,
         artifacts: [artifact],
         pending_inputs: [],
         operations: [
+          { id: "mock_op_1", name: "Understanding creative intent", kind: "planning", status: "completed", completed: 1, total: 6 },
+          { id: "mock_op_2", name: "Refining visual direction", kind: "planning", status: "completed", completed: 2, total: 6 },
+          { id: "mock_op_3", name: "Preparing composition", kind: "planning", status: "completed", completed: 3, total: 6 },
+          { id: "mock_op_4", name: "Simulating image generation", kind: "generation", status: "completed", completed: 4, total: 6 },
+          { id: "mock_op_5", name: "Creating demo output", kind: "generation", status: "completed", completed: 5, total: 6 },
           {
-            id: "mock_op_render",
-            name: "Load local sample asset",
+            id: "mock_op_6",
+            name: "Preparing asset inspection",
             kind: "generation",
             status: "completed",
-            completed: 2,
-            total: 2,
-            message: "Local sample ready",
+            completed: 6,
+            total: 6,
+            message: "Demo sample ready for inspection",
           },
         ],
         error: null,

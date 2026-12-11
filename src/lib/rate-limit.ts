@@ -50,6 +50,62 @@ export interface RateLimiter {
   recordSuccess(clientId: string): Promise<void>;
 }
 
+export type TrustedProxyPlatform = "vercel" | "cloudflare" | "none";
+
+/**
+ * Extract a client IP ONLY from a verified deployment proxy/platform configuration.
+ * - Vercel (`VERCEL=1` or `STUDIOFLOW_TRUST_PROXY_PLATFORM=vercel`): reads documented `x-vercel-forwarded-for`.
+ * - Cloudflare (`STUDIOFLOW_TRUST_PROXY_PLATFORM=cloudflare`): reads `cf-connecting-ip` (requires verified Cloudflare origin protection).
+ * - Reverse proxy (`STUDIOFLOW_TRUST_PROXY_HEADERS=true`): reads `x-real-ip` or rightmost `x-forwarded-for` hop.
+ * Otherwise returns a deterministic fallback bucket so unverified headers cannot spoof client identity.
+ */
+export function resolveTrustedClientIp(
+  headers: Pick<Headers, "get">,
+  options: {
+    trustedProxyPlatform?: TrustedProxyPlatform;
+    trustProxyHeaders?: boolean;
+    isProduction?: boolean;
+  } = {}
+): string {
+  const envPlatform = process.env.STUDIOFLOW_TRUST_PROXY_PLATFORM?.trim().toLowerCase();
+  const platform: TrustedProxyPlatform =
+    options.trustedProxyPlatform ??
+    (envPlatform === "cloudflare"
+      ? "cloudflare"
+      : envPlatform === "vercel" || process.env.VERCEL === "1"
+        ? "vercel"
+        : "none");
+
+  if (platform === "vercel") {
+    const vercelIp = headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+    if (vercelIp) return vercelIp;
+  }
+
+  if (platform === "cloudflare") {
+    const cfIp = headers.get("cf-connecting-ip")?.split(",")[0]?.trim();
+    if (cfIp) return cfIp;
+  }
+
+  const trustProxy =
+    options.trustProxyHeaders ?? process.env.STUDIOFLOW_TRUST_PROXY_HEADERS === "true";
+  if (trustProxy) {
+    const realIp = headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+    const xff = headers.get("x-forwarded-for");
+    if (xff) {
+      const parts = xff
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      // Rightmost hop is appended by the trusted edge proxy, not the client.
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
+  }
+
+  const isProd = options.isProduction ?? process.env.NODE_ENV === "production";
+  return isProd ? "untrusted-proxy-client" : "local-dev";
+}
+
 /**
  * Derive a privacy-safe hashed client identifier from request headers.
  * Never stores or logs raw IP addresses.

@@ -23,11 +23,8 @@ type HealthResponse = {
 };
 
 export async function GET() {
-  const configured = Boolean(process.env.FAL_KEY?.trim());
-  const status: HealthResponse["status"] = configured ? "configured" : "missing_key";
-
-  let provider: ProviderMode = process.env.NODE_ENV === "production" ? "fal" : "mock";
-  let mockAllowed = process.env.NODE_ENV !== "production";
+  let provider: ProviderMode = "mock";
+  let mockAllowed = true;
   let providerError: string | undefined;
 
   try {
@@ -41,12 +38,16 @@ export async function GET() {
         : "Invalid provider configuration.";
   }
 
+  const hasFalKey = Boolean(process.env.FAL_KEY?.trim());
+  const configured = provider === "mock" ? true : hasFalKey;
+  const status: HealthResponse["status"] = configured ? "configured" : "missing_key";
+
   const message =
     provider === "mock"
-      ? "Development mock provider is active (local sample assets only, zero fal spend)."
-      : configured
-        ? "FAL_KEY is configured on the server for live fal Agent SDK orchestration."
-        : "FAL_KEY is missing on the server. Add it to .env.local and restart the dev server.";
+      ? "Demo Mode — Simulated Generation active (local demo assets only, zero external API calls)."
+      : hasFalKey
+        ? "Live fal.ai Mode enabled (FAL_KEY present on server; no generation executed yet)."
+        : "Live fal.ai Mode is selected, but FAL_KEY is missing on the server. Add it to .env.local and restart.";
 
   const payload: HealthResponse = {
     configured,
@@ -59,7 +60,7 @@ export async function GET() {
       distributedRateLimiterConfigured: isDistributedRateLimiterConfigured(),
       authenticationIntegrated: AUTHENTICATION_INTEGRATED,
       unauthenticatedBetaEnabled:
-        process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA === "true",
+        provider === "mock" || process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA === "true",
     },
     ...(providerError ? { providerError } : {}),
   };

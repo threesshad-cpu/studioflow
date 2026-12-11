@@ -8,6 +8,7 @@ import {
   AUTHENTICATION_INTEGRATED,
   getRateLimiter,
   hashClientIdentifier,
+  resolveTrustedClientIp,
 } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -237,9 +238,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const clientId = hashClientIdentifier(
-    request.headers.get("x-forwarded-for") ?? request.headers.get("x-real-ip")
-  );
+  const clientId = hashClientIdentifier(resolveTrustedClientIp(request.headers));
   const idempotencyKey = payload.idempotencyKey;
 
   let releaseLimit: () => Promise<void> = async () => {};

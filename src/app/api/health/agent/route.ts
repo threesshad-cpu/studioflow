@@ -1,4 +1,6 @@
 import { createFalClient } from "@fal-ai/client";
+import { getProviderSelection, ProviderConfigError } from "@/lib/agent-provider";
+import { isLiveFalDisabledForTest } from "@/lib/fal-agent";
 import { buildSdkErrorResponse, type DiagnosticResponse } from "@/lib/fal-health";
 
 export const runtime = "nodejs";
@@ -7,8 +9,37 @@ export const dynamic = "force-dynamic";
 const METHOD = "agent.conversations.list";
 
 export async function GET() {
-  const apiKey = process.env.FAL_KEY?.trim();
+  try {
+    const { mode } = getProviderSelection();
+    if (mode === "mock") {
+      return Response.json(
+        {
+          status: "demo_mode",
+          message: "Demo Mode — Simulated Generation active. External fal Agent API calls are disabled.",
+          method: "local.mock.agent",
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+  } catch (error) {
+    const payload: DiagnosticResponse = {
+      status: "error",
+      message: error instanceof ProviderConfigError ? error.message : "Invalid provider configuration.",
+      method: METHOD,
+    };
+    return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+  }
 
+  if (isLiveFalDisabledForTest()) {
+    const payload: DiagnosticResponse = {
+      status: "error",
+      message: "Live fal.ai client calls are disabled during automated tests.",
+      method: METHOD,
+    };
+    return Response.json(payload, { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+
+  const apiKey = process.env.FAL_KEY?.trim();
   if (!apiKey) {
     const payload: DiagnosticResponse = {
       status: "authentication_failed",
