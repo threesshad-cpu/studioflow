@@ -51,6 +51,11 @@ export interface AgentProvider {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): AsyncIterable<AgentSnapshot>;
+  retrieveResponse?(params: {
+    responseId: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<AgentSnapshot | null>;
 }
 
 export class ProviderConfigError extends Error {

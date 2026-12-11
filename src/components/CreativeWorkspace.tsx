@@ -18,9 +18,13 @@ import {
   applySnapshotToMessages,
   deserializeSessions,
   extractSessionAssets,
+  FINAL_RECOVERY_FAILURE_MESSAGE,
   markStreamIncomplete,
   MAX_STORED_SESSIONS,
   parseHealthPayload,
+  pollRecoveredResponse,
+  RECOVERY_MAX_ATTEMPTS,
+  RECOVERY_POLL_INTERVAL_MS,
   saveSessionsToStorage,
   type LiveAccessState,
 } from "@/lib/studio-state";
@@ -258,7 +262,86 @@ export function CreativeWorkspace() {
     }
   }, [sessionAssets, selectedAssetId]);
 
-  async function consumeStream(response: Response, assistantId: string, fallbackPrompt?: string) {
+  function finalizeIncomplete(assistantId: string, errMsg: string, fallbackPrompt?: string) {
+    setNotice(errMsg);
+    if (fallbackPrompt) {
+      setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+    }
+    setMessages((current) => markStreamIncomplete(current, assistantId, errMsg));
+  }
+
+  async function recoverResponse(options: {
+    responseId: string;
+    assistantId: string;
+    requestedMode: "mock" | "fal";
+    fallbackPrompt?: string;
+    signal?: AbortSignal;
+  }) {
+    const { responseId, assistantId, requestedMode, fallbackPrompt, signal } = options;
+
+    setNotice("Stream interrupted. Recovering existing generation result...");
+
+    const outcome = await pollRecoveredResponse({
+      responseId,
+      requestedMode,
+      signal,
+      maxAttempts: RECOVERY_MAX_ATTEMPTS,
+      pollIntervalMs: RECOVERY_POLL_INTERVAL_MS,
+      onSnapshot: (snapshot) => {
+        if (typeof snapshot.conversation_id === "string" && snapshot.conversation_id) {
+          setConversation(snapshot.conversation_id);
+        }
+        setMessages((current) => applySnapshotToMessages(current, assistantId, snapshot).messages);
+      },
+    });
+
+    if (outcome.status === "aborted") {
+      return;
+    }
+
+    if (outcome.status === "unauthorized") {
+      void refreshHealth();
+      setAccessModalError(outcome.message);
+      setAccessModalOpen(true);
+      finalizeIncomplete(assistantId, outcome.message, fallbackPrompt);
+      return;
+    }
+
+    if (outcome.status === "rate_limited" || outcome.status === "incomplete") {
+      finalizeIncomplete(assistantId, outcome.message, fallbackPrompt);
+      return;
+    }
+
+    const { snapshot, snapshotStatus } = outcome;
+    if (typeof snapshot.error === "string" && snapshot.error) {
+      setNotice(snapshot.error);
+    } else if (snapshot.error) {
+      setNotice("The agent reported an error.");
+    } else {
+      setNotice("");
+    }
+    if (
+      fallbackPrompt &&
+      (snapshotStatus === "failed" ||
+        snapshotStatus === "incomplete" ||
+        snapshotStatus === "cancelled")
+    ) {
+      setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+    }
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === assistantId ? { ...message, pending: false } : message
+      )
+    );
+  }
+
+  async function consumeStream(
+    response: Response,
+    assistantId: string,
+    fallbackPrompt?: string,
+    requestedMode: "mock" | "fal" = "mock",
+    signal?: AbortSignal
+  ) {
     if (!response.ok || !response.body) {
       const data = await response.json().catch(() => ({}));
       if (response.status === 401) {
@@ -276,88 +359,120 @@ export function CreativeWorkspace() {
     let buffer = "";
     let receivedTerminalEvent = false;
     let waitingForInput = false;
+    let lastResponseId = "";
+    let recoverableTimeout = false;
+    let timeoutErrorMessage = "";
 
-    while (true) {
-      const { value: chunk, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(chunk, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
+    try {
+      while (true) {
+        const { value: chunk, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(chunk, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? "";
 
-      for (const frame of frames) {
-        const lines = frame.split(/\r?\n/);
-        let event = "";
-        const dataLines: string[] = [];
-        for (const line of lines) {
-          if (line.startsWith("event:")) {
-            event = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            dataLines.push(line.slice(5).trimStart());
+        for (const frame of frames) {
+          const lines = frame.split(/\r?\n/);
+          let event = "";
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith("event:")) {
+              event = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
           }
-        }
-        if (!event || dataLines.length === 0) continue;
+          if (!event || dataLines.length === 0) continue;
 
-        let data: Record<string, unknown>;
-        try {
-          data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
+          let data: Record<string, unknown>;
+          try {
+            data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
 
-        if (event === "snapshot") {
-          if (typeof data?.conversation_id === "string" && data.conversation_id) {
-            setConversation(data.conversation_id);
+          if (event === "snapshot") {
+            if (typeof data?.id === "string" && data.id) {
+              lastResponseId = data.id;
+            }
+            if (typeof data?.conversation_id === "string" && data.conversation_id) {
+              setConversation(data.conversation_id);
+            }
+            waitingForInput = data?.phase === "waiting_for_input";
+            if (typeof data?.error === "string") {
+              setNotice(data.error);
+            } else if (data?.error) {
+              setNotice("The agent reported an error.");
+            }
+            if (
+              fallbackPrompt &&
+              (data?.status === "failed" || data?.status === "incomplete" || data?.status === "cancelled")
+            ) {
+              setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+            }
+            setMessages((current) => applySnapshotToMessages(current, assistantId, data).messages);
           }
-          waitingForInput = data?.phase === "waiting_for_input";
-          if (typeof data?.error === "string") {
-            setNotice(data.error);
-          } else if (data?.error) {
-            setNotice("The agent reported an error.");
+          if (event === "failure") {
+            const errMsg =
+              typeof data.error === "string" && data.error
+                ? data.error
+                : "The agent request failed.";
+            const isRecoverable =
+              data?.recoverable === true || data?.code === "stream_timeout";
+            if (isRecoverable && lastResponseId && !signal?.aborted) {
+              recoverableTimeout = true;
+              timeoutErrorMessage = errMsg;
+              continue;
+            }
+            receivedTerminalEvent = true;
+            setNotice(errMsg);
+            if (fallbackPrompt) {
+              setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+            }
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId
+                  ? { ...message, pending: false, status: "failed", errorText: errMsg }
+                  : message
+              )
+            );
           }
-          if (
-            fallbackPrompt &&
-            (data?.status === "failed" || data?.status === "incomplete" || data?.status === "cancelled")
-          ) {
-            setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+          if (event === "done") {
+            receivedTerminalEvent = true;
+            setMessages((current) =>
+              current.map((message) =>
+                message.id === assistantId ? { ...message, pending: false } : message
+              )
+            );
           }
-          setMessages((current) => applySnapshotToMessages(current, assistantId, data).messages);
         }
-        if (event === "failure") {
-          receivedTerminalEvent = true;
-          const errMsg =
-            typeof data.error === "string" && data.error
-              ? data.error
-              : "The agent request failed.";
-          setNotice(errMsg);
-          if (fallbackPrompt) {
-            setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
-          }
-          setMessages((current) =>
-            current.map((message) =>
-              message.id === assistantId
-                ? { ...message, pending: false, status: "failed", errorText: errMsg }
-                : message
-            )
-          );
-        }
-        if (event === "done") {
-          receivedTerminalEvent = true;
-          setMessages((current) =>
-            current.map((message) =>
-              message.id === assistantId ? { ...message, pending: false } : message
-            )
-          );
-        }
+      }
+    } catch (streamError) {
+      if (
+        signal?.aborted ||
+        (streamError instanceof Error && streamError.name === "AbortError") ||
+        !lastResponseId
+      ) {
+        throw streamError;
       }
     }
 
     if (!receivedTerminalEvent && !waitingForInput) {
-      const incompleteMsg = "Stream ended unexpectedly before completion. Please try again.";
-      setNotice(incompleteMsg);
-      if (fallbackPrompt) {
-        setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
+      if (lastResponseId && !signal?.aborted) {
+        await recoverResponse({
+          responseId: lastResponseId,
+          assistantId,
+          requestedMode,
+          fallbackPrompt,
+          signal,
+        });
+        return;
       }
-      setMessages((current) => markStreamIncomplete(current, assistantId, incompleteMsg));
+
+      const incompleteMsg = recoverableTimeout
+        ? FINAL_RECOVERY_FAILURE_MESSAGE
+        : timeoutErrorMessage || "Stream ended unexpectedly before completion. Please try again.";
+      finalizeIncomplete(assistantId, incompleteMsg, fallbackPrompt);
       return;
     }
 
@@ -425,7 +540,7 @@ export function CreativeWorkspace() {
           idempotencyKey,
         }),
       });
-      await consumeStream(response, assistantId, clean);
+      await consumeStream(response, assistantId, clean, requestedMode, controller.signal);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
@@ -493,7 +608,7 @@ export function CreativeWorkspace() {
           idempotencyKey,
         }),
       });
-      await consumeStream(response, assistantId);
+      await consumeStream(response, assistantId, undefined, requestedMode, controller.signal);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;

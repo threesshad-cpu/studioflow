@@ -96,6 +96,10 @@ const {
   deserializeSessions,
   saveSessionsToStorage,
   SESSION_SCHEMA_VERSION,
+  RECOVERY_MAX_ATTEMPTS,
+  RECOVERY_POLL_INTERVAL_MS,
+  FINAL_RECOVERY_FAILURE_MESSAGE,
+  pollRecoveredResponse,
 } = loadTsModule("src/lib/studio-state.ts");
 
 async function runTests() {
@@ -1401,7 +1405,1193 @@ async function runTests() {
     }
   });
 
-  console.log(`PASSED ${results.length}/29 tests:`);
+  await test("30", "Slow SSE stream emits keepalive heartbeats, cleans up timers, and handles client disconnect", async () => {
+    const nodePath = require("node:path");
+    const upstashUrl = "https://mock-upstash-sse.example.test";
+    const falProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/fal-provider.ts");
+    const mockProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/mock-provider.ts");
+    const agentProviderFile = nodePath.resolve(process.cwd(), "src/lib/agent-provider.ts");
+    const guardFile = nodePath.resolve(process.cwd(), "src/lib/agent-request-guard.ts");
+    const rateLimitFile = nodePath.resolve(process.cwd(), "src/lib/rate-limit.ts");
+    const liveAuthFile = nodePath.resolve(process.cwd(), "src/lib/live-auth.ts");
+    const agentRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/route.ts");
+    const authRouteFile = nodePath.resolve(process.cwd(), "src/app/api/auth/unlock/route.ts");
+
+    const trackedPaths = [
+      falProviderFile,
+      mockProviderFile,
+      agentProviderFile,
+      guardFile,
+      rateLimitFile,
+      liveAuthFile,
+      agentRouteFile,
+      authRouteFile,
+    ];
+    const savedCache = new Map(trackedPaths.map((p) => [p, cache.get(p)]));
+
+    const prevFetch = globalThis.fetch;
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      STUDIOFLOW_PROVIDER: process.env.STUDIOFLOW_PROVIDER,
+      STUDIOFLOW_DISABLE_LIVE_FAL: process.env.STUDIOFLOW_DISABLE_LIVE_FAL,
+      STUDIOFLOW_ACCESS_PASSWORD: process.env.STUDIOFLOW_ACCESS_PASSWORD,
+      STUDIOFLOW_SESSION_SECRET: process.env.STUDIOFLOW_SESSION_SECRET,
+      FAL_KEY: process.env.FAL_KEY,
+      UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+      UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+      STUDIOFLOW_HEARTBEAT_INTERVAL_MS: process.env.STUDIOFLOW_HEARTBEAT_INTERVAL_MS,
+      STUDIOFLOW_REQUEST_TIMEOUT_MS: process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS,
+    };
+
+    const redisStore = new Map();
+    const execRedis = (cmd) => {
+      if (!Array.isArray(cmd) || cmd.length === 0) return null;
+      const op = String(cmd[0]).toUpperCase();
+      if (op === "GET") {
+        const k = String(cmd[1] ?? "");
+        return redisStore.has(k) ? redisStore.get(k) : null;
+      }
+      if (op === "SET") {
+        const k = String(cmd[1] ?? "");
+        const v = String(cmd[2] ?? "");
+        const upperArgs = cmd.slice(3).map((x) => String(x).toUpperCase());
+        if (upperArgs.includes("NX") && redisStore.has(k)) return null;
+        redisStore.set(k, v);
+        return "OK";
+      }
+      if (op === "SETEX") {
+        redisStore.set(String(cmd[1] ?? ""), String(cmd[3] ?? ""));
+        return "OK";
+      }
+      if (op === "DEL") {
+        let deleted = 0;
+        for (const k of cmd.slice(1)) {
+          if (redisStore.delete(String(k))) deleted += 1;
+        }
+        return deleted;
+      }
+      if (op === "INCR") {
+        const k = String(cmd[1] ?? "");
+        const next = Number(redisStore.get(k) ?? "0") + 1;
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "DECR") {
+        const k = String(cmd[1] ?? "");
+        const next = Math.max(0, Number(redisStore.get(k) ?? "0") - 1);
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "EXPIRE" || op === "PEXPIRE") return redisStore.has(String(cmd[1] ?? "")) ? 1 : 0;
+      if (op === "TTL" || op === "PTTL") return redisStore.has(String(cmd[1] ?? "")) ? 60 : -2;
+      return "OK";
+    };
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      delete process.env.STUDIOFLOW_DISABLE_LIVE_FAL;
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "test-live-password-30";
+      process.env.STUDIOFLOW_SESSION_SECRET = "s".repeat(48);
+      process.env.FAL_KEY = "dummy_fal_key_for_offline_test";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token";
+      process.env.STUDIOFLOW_HEARTBEAT_INTERVAL_MS = "25";
+      process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS = "5000";
+
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (/fal\.(ai|run)/i.test(url)) {
+          throw new Error(`BLOCKED external fal network call during test: ${url}`);
+        }
+        if (url.startsWith(upstashUrl)) {
+          const parsedUrl = new URL(url);
+          if (parsedUrl.pathname.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            return new Response(JSON.stringify(cmds.map((c) => ({ result: execRedis(c) }))), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsedUrl.pathname.startsWith("/get/")) {
+            const key = decodeURIComponent(parsedUrl.pathname.slice(5));
+            return new Response(JSON.stringify({ result: execRedis(["GET", key]) }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const cmd = JSON.parse(String(init?.body ?? "[]"));
+          return new Response(JSON.stringify({ result: execRedis(cmd) }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected network fetch during offline test: ${url}`);
+      };
+
+      let observedSignal;
+      let streamMode = "slow";
+      for (const p of trackedPaths) cache.delete(p);
+
+      cache.set(falProviderFile, {
+        exports: {
+          FAL_AGENT_MODEL_LABEL: "fal-agent-sdk",
+          toAgentSnapshot: (r) => r,
+          createFalProvider: () => ({
+            mode: "fal",
+            isConfigured: true,
+            async *streamTurn(params) {
+              observedSignal = params.signal;
+              yield {
+                id: "resp_slow_30",
+                status: "in_progress",
+                phase: "generating",
+                output_text: "",
+                artifacts: [],
+                pending_inputs: [],
+                operations: [
+                  { id: "op_1", tool: "fal-ai/nano-banana-2", status: "in_progress" },
+                ],
+                conversation_id: "conv_slow_30",
+                sequence_number: 1,
+                error: null,
+                is_mock: false,
+                provider: "fal",
+                model: "fal-agent-sdk",
+              };
+
+              if (streamMode === "slow") {
+                await new Promise((r) => setTimeout(r, 110));
+                yield {
+                  id: "resp_slow_30",
+                  status: "completed",
+                  phase: "completed",
+                  output_text: "Slow image finished",
+                  artifacts: [
+                    {
+                      id: "art_slow_30",
+                      kind: "image",
+                      url: "https://mock.cdn.invalid/slow-30.png",
+                      is_mock: false,
+                      provider: "fal",
+                    },
+                  ],
+                  pending_inputs: [],
+                  operations: [
+                    { id: "op_1", tool: "fal-ai/nano-banana-2", status: "completed" },
+                  ],
+                  conversation_id: "conv_slow_30",
+                  sequence_number: 2,
+                  error: null,
+                  is_mock: false,
+                  provider: "fal",
+                  model: "fal-agent-sdk",
+                };
+              } else {
+                await new Promise((resolve) => {
+                  if (params.signal?.aborted) {
+                    resolve();
+                    return;
+                  }
+                  params.signal?.addEventListener("abort", resolve, { once: true });
+                });
+              }
+            },
+            async *answerInput() {},
+            async retrieveResponse() {
+              return null;
+            },
+          }),
+        },
+      });
+
+      const { POST: loginPost } = loadTsModule("src/app/api/auth/unlock/route.ts");
+      const { POST: agentPost } = loadTsModule("src/app/api/agent/route.ts");
+
+      const loginRes = await loginPost(
+        new Request("https://example.vercel.app/api/auth/unlock", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.30" },
+          body: JSON.stringify({ password: "test-live-password-30" }),
+        })
+      );
+      assert.equal(loginRes.status, 200);
+      const setCookie = loginRes.headers.get("set-cookie");
+      assert.ok(setCookie, "Expected session cookie on login");
+      const sessionCookie = setCookie.split(";")[0];
+
+      // 1. Slow response receives keepalive comments before done event
+      streamMode = "slow";
+      const slowRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            "x-forwarded-for": "198.51.100.30",
+          },
+          body: JSON.stringify({
+            input: "Slow crystal sphere",
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_slow_30_1111",
+          }),
+        })
+      );
+      assert.equal(slowRes.status, 200);
+      const rawSse = await slowRes.text();
+      assert.match(rawSse, /: keepalive\n\n/, "Expected SSE keepalive comment during slow inference");
+      assert.match(rawSse, /event: done\n/, "Expected terminal done event after heartbeats");
+      assert.match(rawSse, /"Slow image finished"/);
+
+      // Verify SSE frame parser ignores : keepalive comments cleanly
+      const parsedEvents = [];
+      for (const frame of rawSse.split(/\r?\n\r?\n/)) {
+        let ev = "";
+        const dataLines = [];
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith("event:")) ev = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (ev && dataLines.length > 0) {
+          parsedEvents.push({ ev, data: JSON.parse(dataLines.join("\n")) });
+        }
+      }
+      assert.ok(parsedEvents.some((e) => e.ev === "snapshot" && e.data.status === "completed"));
+      assert.ok(parsedEvents.some((e) => e.ev === "done"));
+
+      // 2. Client disconnect (reader.cancel) aborts upstream signal and cleans timers
+      streamMode = "hang";
+      const cancelRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            "x-forwarded-for": "198.51.100.31",
+          },
+          body: JSON.stringify({
+            input: "Disconnect mid-stream",
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_cancel_30_2222",
+          }),
+        })
+      );
+      assert.equal(cancelRes.status, 200);
+      const reader = cancelRes.body.getReader();
+      const firstRead = await reader.read();
+      assert.equal(firstRead.done, false);
+      await reader.cancel("user navigated away");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(observedSignal.aborted, true, "Expected stream cancel to abort upstream signal");
+    } finally {
+      for (const [p, entry] of savedCache.entries()) {
+        if (entry) cache.set(p, entry);
+        else cache.delete(p);
+      }
+      globalThis.fetch = prevFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  await test("31", "Server timeout emits explicit failure event before closing writable stream", async () => {
+    const nodePath = require("node:path");
+    const upstashUrl = "https://mock-upstash-timeout.example.test";
+    const falProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/fal-provider.ts");
+    const mockProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/mock-provider.ts");
+    const agentProviderFile = nodePath.resolve(process.cwd(), "src/lib/agent-provider.ts");
+    const guardFile = nodePath.resolve(process.cwd(), "src/lib/agent-request-guard.ts");
+    const rateLimitFile = nodePath.resolve(process.cwd(), "src/lib/rate-limit.ts");
+    const liveAuthFile = nodePath.resolve(process.cwd(), "src/lib/live-auth.ts");
+    const agentRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/route.ts");
+    const authRouteFile = nodePath.resolve(process.cwd(), "src/app/api/auth/unlock/route.ts");
+
+    const trackedPaths = [
+      falProviderFile,
+      mockProviderFile,
+      agentProviderFile,
+      guardFile,
+      rateLimitFile,
+      liveAuthFile,
+      agentRouteFile,
+      authRouteFile,
+    ];
+    const savedCache = new Map(trackedPaths.map((p) => [p, cache.get(p)]));
+
+    const prevFetch = globalThis.fetch;
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      STUDIOFLOW_PROVIDER: process.env.STUDIOFLOW_PROVIDER,
+      STUDIOFLOW_DISABLE_LIVE_FAL: process.env.STUDIOFLOW_DISABLE_LIVE_FAL,
+      STUDIOFLOW_ACCESS_PASSWORD: process.env.STUDIOFLOW_ACCESS_PASSWORD,
+      STUDIOFLOW_SESSION_SECRET: process.env.STUDIOFLOW_SESSION_SECRET,
+      FAL_KEY: process.env.FAL_KEY,
+      UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+      UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+      STUDIOFLOW_HEARTBEAT_INTERVAL_MS: process.env.STUDIOFLOW_HEARTBEAT_INTERVAL_MS,
+      STUDIOFLOW_REQUEST_TIMEOUT_MS: process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS,
+    };
+
+    const redisStore = new Map();
+    const execRedis = (cmd) => {
+      if (!Array.isArray(cmd) || cmd.length === 0) return null;
+      const op = String(cmd[0]).toUpperCase();
+      if (op === "GET") return redisStore.get(String(cmd[1] ?? "")) ?? null;
+      if (op === "SET") {
+        const k = String(cmd[1] ?? "");
+        const upperArgs = cmd.slice(3).map((x) => String(x).toUpperCase());
+        if (upperArgs.includes("NX") && redisStore.has(k)) return null;
+        redisStore.set(k, String(cmd[2] ?? ""));
+        return "OK";
+      }
+      if (op === "INCR") {
+        const k = String(cmd[1] ?? "");
+        const next = Number(redisStore.get(k) ?? "0") + 1;
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "DECR") {
+        const k = String(cmd[1] ?? "");
+        const next = Math.max(0, Number(redisStore.get(k) ?? "0") - 1);
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "EXPIRE" || op === "PEXPIRE") return 1;
+      if (op === "DEL") return 1;
+      return "OK";
+    };
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      delete process.env.STUDIOFLOW_DISABLE_LIVE_FAL;
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "test-live-password-31";
+      process.env.STUDIOFLOW_SESSION_SECRET = "t".repeat(48);
+      process.env.FAL_KEY = "dummy_fal_key_for_timeout_test";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token";
+      process.env.STUDIOFLOW_HEARTBEAT_INTERVAL_MS = "25";
+      process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS = "80";
+
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (/fal\.(ai|run)/i.test(url)) {
+          throw new Error(`BLOCKED external fal network call during test: ${url}`);
+        }
+        if (url.startsWith(upstashUrl)) {
+          const parsedUrl = new URL(url);
+          if (parsedUrl.pathname.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            return new Response(JSON.stringify(cmds.map((c) => ({ result: execRedis(c) }))), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsedUrl.pathname.startsWith("/get/")) {
+            const key = decodeURIComponent(parsedUrl.pathname.slice(5));
+            return new Response(JSON.stringify({ result: execRedis(["GET", key]) }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const cmd = JSON.parse(String(init?.body ?? "[]"));
+          return new Response(JSON.stringify({ result: execRedis(cmd) }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected network fetch during offline test: ${url}`);
+      };
+
+      for (const p of trackedPaths) cache.delete(p);
+
+      cache.set(falProviderFile, {
+        exports: {
+          FAL_AGENT_MODEL_LABEL: "fal-agent-sdk",
+          toAgentSnapshot: (r) => r,
+          createFalProvider: () => ({
+            mode: "fal",
+            isConfigured: true,
+            async *streamTurn(params) {
+              yield {
+                id: "resp_timeout_31",
+                status: "in_progress",
+                phase: "generating",
+                output_text: "",
+                artifacts: [],
+                pending_inputs: [],
+                operations: [{ id: "op_t1", tool: "gpt-image-2", status: "in_progress" }],
+                conversation_id: "conv_timeout_31",
+                sequence_number: 1,
+                error: null,
+                is_mock: false,
+                provider: "fal",
+                model: "fal-agent-sdk",
+              };
+
+              await new Promise((resolve) => {
+                if (params.signal?.aborted) {
+                  resolve();
+                  return;
+                }
+                params.signal?.addEventListener("abort", resolve, { once: true });
+              });
+              throw new Error("The operation was aborted due to timeout");
+            },
+            async *answerInput() {},
+            async retrieveResponse() {
+              return null;
+            },
+          }),
+        },
+      });
+
+      const { POST: loginPost } = loadTsModule("src/app/api/auth/unlock/route.ts");
+      const { POST: agentPost, maxDuration } = loadTsModule("src/app/api/agent/route.ts");
+
+      assert.equal(maxDuration, 60, "Expected explicit safe Vercel Hobby maxDuration=60 on /api/agent");
+
+      const loginRes = await loginPost(
+        new Request("https://example.vercel.app/api/auth/unlock", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.32" },
+          body: JSON.stringify({ password: "test-live-password-31" }),
+        })
+      );
+      assert.equal(loginRes.status, 200);
+      const sessionCookie = loginRes.headers.get("set-cookie").split(";")[0];
+
+      const res = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            "x-forwarded-for": "198.51.100.32",
+          },
+          body: JSON.stringify({
+            input: "Timed out landscape",
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_timeout_31_1111",
+          }),
+        })
+      );
+      assert.equal(res.status, 200);
+      const sseText = await res.text();
+      assert.match(sseText, /"id":"resp_timeout_31"/);
+      assert.match(sseText, /event: failure\n/);
+      assert.doesNotMatch(sseText, /event: done\n/);
+
+      const failureMatch = sseText.match(/event: failure\ndata: (.+)\n/);
+      assert.ok(failureMatch, "Expected JSON data on failure event");
+      const failureData = JSON.parse(failureMatch[1]);
+      assert.equal(failureData.code, "stream_timeout");
+      assert.equal(failureData.recoverable, true);
+      assert.ok(typeof failureData.requestId === "string" && failureData.requestId.length > 0);
+      assert.match(failureData.error, /timed out|time limit/i);
+    } finally {
+      for (const [p, entry] of savedCache.entries()) {
+        if (entry) cache.set(p, entry);
+        else cache.delete(p);
+      }
+      globalThis.fetch = prevFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  await test("32", "Background recovery retrieves existing responseId securely without creating a new generation", async () => {
+    const nodePath = require("node:path");
+    const nodeFs = require("node:fs");
+    const upstashUrl = "https://mock-upstash-recovery.example.test";
+    const falProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/fal-provider.ts");
+    const mockProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/mock-provider.ts");
+    const agentProviderFile = nodePath.resolve(process.cwd(), "src/lib/agent-provider.ts");
+    const guardFile = nodePath.resolve(process.cwd(), "src/lib/agent-request-guard.ts");
+    const rateLimitFile = nodePath.resolve(process.cwd(), "src/lib/rate-limit.ts");
+    const liveAuthFile = nodePath.resolve(process.cwd(), "src/lib/live-auth.ts");
+    const agentRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/route.ts");
+    const statusRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/status/route.ts");
+    const authRouteFile = nodePath.resolve(process.cwd(), "src/app/api/auth/unlock/route.ts");
+    const logoutRouteFile = nodePath.resolve(process.cwd(), "src/app/api/auth/lock/route.ts");
+
+    const trackedPaths = [
+      falProviderFile,
+      mockProviderFile,
+      agentProviderFile,
+      guardFile,
+      rateLimitFile,
+      liveAuthFile,
+      agentRouteFile,
+      statusRouteFile,
+      authRouteFile,
+      logoutRouteFile,
+    ];
+    const savedCache = new Map(trackedPaths.map((p) => [p, cache.get(p)]));
+
+    // Part A: Verify direct createFalProvider.retrieveResponse uses responses.retrieve (never stream/create/answer)
+    let sdkStreamCalls = 0;
+    let sdkAnswerCalls = 0;
+    const retrieveCallsArgs = [];
+    const statusSequence = ["in_progress", "completed", "failed", "cancelled", "incomplete"];
+    let statusIdx = 0;
+    const directFalProvider = createFalProvider(async () => ({
+      async *stream() {
+        sdkStreamCalls += 1;
+      },
+      responses: {
+        async answer() {
+          sdkAnswerCalls += 1;
+          return {};
+        },
+        async *stream() {
+          sdkStreamCalls += 1;
+        },
+        async retrieve(id, opts) {
+          retrieveCallsArgs.push({ id, opts });
+          const st = statusSequence[statusIdx++] ?? "completed";
+          return {
+            id,
+            status: st,
+            output_text: st === "completed" ? "Recovered final output" : "",
+            artifacts:
+              st === "completed"
+                ? [{ id: "art_rec", kind: "image", url: "https://fal.media/recovered-direct.jpg" }]
+                : [],
+            pending_inputs: [],
+            output: [],
+            error: st === "failed" ? { message: "Upstream model failed" } : null,
+            fal: {
+              conversation_id: "conv_rec_direct",
+              phase: st === "completed" ? "completed" : st === "in_progress" ? "generating" : st,
+              sequence_number: statusIdx,
+            },
+          };
+        },
+      },
+    }));
+
+    const rInProgress = await directFalProvider.retrieveResponse({ responseId: "resp_direct_1", timeoutMs: 4000 });
+    assert.equal(rInProgress.status, "in_progress");
+    const rCompleted = await directFalProvider.retrieveResponse({ responseId: "resp_direct_1" });
+    assert.equal(rCompleted.status, "completed");
+    assert.equal(rCompleted.is_mock, false);
+    assert.equal(rCompleted.provider, "fal");
+    assert.equal(rCompleted.artifacts[0].url, "https://fal.media/recovered-direct.jpg");
+    const rFailed = await directFalProvider.retrieveResponse({ responseId: "resp_direct_1" });
+    assert.equal(rFailed.status, "failed");
+    assert.equal(rFailed.error, "Upstream model failed");
+    const rCancelled = await directFalProvider.retrieveResponse({ responseId: "resp_direct_1" });
+    assert.equal(rCancelled.status, "cancelled");
+    const rIncomplete = await directFalProvider.retrieveResponse({ responseId: "resp_direct_1" });
+    assert.equal(rIncomplete.status, "incomplete");
+    assert.equal(sdkStreamCalls, 0);
+    assert.equal(sdkAnswerCalls, 0);
+    assert.equal(retrieveCallsArgs.length, 5);
+
+    // Part B: Route-level stream interruption -> GET /api/agent/status recovery + auth/rate-limit checks
+    const prevFetch = globalThis.fetch;
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      STUDIOFLOW_PROVIDER: process.env.STUDIOFLOW_PROVIDER,
+      STUDIOFLOW_DISABLE_LIVE_FAL: process.env.STUDIOFLOW_DISABLE_LIVE_FAL,
+      STUDIOFLOW_ACCESS_PASSWORD: process.env.STUDIOFLOW_ACCESS_PASSWORD,
+      STUDIOFLOW_SESSION_SECRET: process.env.STUDIOFLOW_SESSION_SECRET,
+      FAL_KEY: process.env.FAL_KEY,
+      UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+      UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+    };
+
+    const redisStore = new Map();
+    const execRedis = (cmd) => {
+      if (!Array.isArray(cmd) || cmd.length === 0) return null;
+      const op = String(cmd[0]).toUpperCase();
+      if (op === "GET") return redisStore.get(String(cmd[1] ?? "")) ?? null;
+      if (op === "SET") {
+        const k = String(cmd[1] ?? "");
+        const upperArgs = cmd.slice(3).map((x) => String(x).toUpperCase());
+        if (upperArgs.includes("NX") && redisStore.has(k)) return null;
+        redisStore.set(k, String(cmd[2] ?? ""));
+        return "OK";
+      }
+      if (op === "INCR") {
+        const k = String(cmd[1] ?? "");
+        const next = Number(redisStore.get(k) ?? "0") + 1;
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "DECR") {
+        const k = String(cmd[1] ?? "");
+        const next = Math.max(0, Number(redisStore.get(k) ?? "0") - 1);
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "EXPIRE" || op === "PEXPIRE") return 1;
+      if (op === "DEL") return 1;
+      return "OK";
+    };
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      delete process.env.STUDIOFLOW_DISABLE_LIVE_FAL;
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "test-live-password-32";
+      process.env.STUDIOFLOW_SESSION_SECRET = "u".repeat(48);
+      process.env.FAL_KEY = "dummy_fal_key_for_recovery_test";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token";
+
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (/fal\.(ai|run)/i.test(url)) {
+          throw new Error(`BLOCKED external fal network call during test: ${url}`);
+        }
+        if (url.startsWith(upstashUrl)) {
+          const parsedUrl = new URL(url);
+          if (parsedUrl.pathname.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            return new Response(JSON.stringify(cmds.map((c) => ({ result: execRedis(c) }))), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsedUrl.pathname.startsWith("/get/")) {
+            const key = decodeURIComponent(parsedUrl.pathname.slice(5));
+            return new Response(JSON.stringify({ result: execRedis(["GET", key]) }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const cmd = JSON.parse(String(init?.body ?? "[]"));
+          return new Response(JSON.stringify({ result: execRedis(cmd) }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected network fetch during offline test: ${url}`);
+      };
+
+      let routeStreamCalls = 0;
+      let routeAnswerCalls = 0;
+      let routeRetrieveCalls = 0;
+
+      for (const p of trackedPaths) cache.delete(p);
+
+      cache.set(falProviderFile, {
+        exports: {
+          FAL_AGENT_MODEL_LABEL: "fal-agent-sdk",
+          toAgentSnapshot: (r) => r,
+          createFalProvider: () => ({
+            mode: "fal",
+            isConfigured: true,
+            async *streamTurn(params) {
+              routeStreamCalls += 1;
+              yield {
+                id: "resp_rec_999",
+                status: "in_progress",
+                phase: "generating",
+                output_text: "",
+                artifacts: [],
+                pending_inputs: [],
+                operations: [{ id: "op_rec", tool: "gpt-image-2", status: "in_progress" }],
+                conversation_id: "conv_rec_999",
+                sequence_number: 1,
+                error: null,
+                is_mock: false,
+                provider: "fal",
+                model: "fal-agent-sdk",
+              };
+              await new Promise((resolve) => {
+                if (params.signal?.aborted) {
+                  resolve();
+                  return;
+                }
+                params.signal?.addEventListener("abort", resolve, { once: true });
+              });
+            },
+            async *answerInput() {
+              routeAnswerCalls += 1;
+            },
+            async retrieveResponse({ responseId }) {
+              routeRetrieveCalls += 1;
+              if (responseId === "resp_unknown") return null;
+              if (routeRetrieveCalls === 1) {
+                return {
+                  id: responseId,
+                  status: "in_progress",
+                  phase: "generating",
+                  output_text: "",
+                  artifacts: [],
+                  pending_inputs: [],
+                  operations: [{ id: "op_rec", tool: "gpt-image-2", status: "in_progress" }],
+                  conversation_id: "conv_rec_999",
+                  sequence_number: 2,
+                  error: null,
+                  is_mock: false,
+                  provider: "fal",
+                  model: "fal-agent-sdk",
+                };
+              }
+              return {
+                id: responseId,
+                status: "completed",
+                phase: "completed",
+                output_text: "Recovered generated result.",
+                artifacts: [
+                  {
+                    id: "art_rec_999",
+                    kind: "image",
+                    url: "https://fal.media/recovered-999.png",
+                    is_mock: false,
+                    provider: "fal",
+                  },
+                ],
+                pending_inputs: [],
+                operations: [{ id: "op_rec", tool: "gpt-image-2", status: "completed" }],
+                conversation_id: "conv_rec_999",
+                sequence_number: 3,
+                error: null,
+                is_mock: false,
+                provider: "fal",
+                model: "fal-agent-sdk",
+              };
+            },
+          }),
+        },
+      });
+
+      const { POST: loginPost } = loadTsModule("src/app/api/auth/unlock/route.ts");
+      const { POST: logoutPost } = loadTsModule("src/app/api/auth/lock/route.ts");
+      const { POST: agentPost } = loadTsModule("src/app/api/agent/route.ts");
+      const { GET: statusGet } = loadTsModule("src/app/api/agent/status/route.ts");
+      const { createLiveSessionToken, LIVE_SESSION_COOKIE_NAME } = loadTsModule("src/lib/live-auth.ts");
+
+      const loginRes = await loginPost(
+        new Request("https://example.vercel.app/api/auth/unlock", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.33" },
+          body: JSON.stringify({ password: "test-live-password-32" }),
+        })
+      );
+      assert.equal(loginRes.status, 200);
+      const validCookie = loginRes.headers.get("set-cookie").split(";")[0];
+
+      // Start initial stream and simulate client/proxy stream interruption
+      const initialRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: validCookie,
+            "x-forwarded-for": "198.51.100.33",
+          },
+          body: JSON.stringify({
+            input: "Floating obsidian library",
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_rec_32_1111",
+          }),
+        })
+      );
+      assert.equal(initialRes.status, 200);
+      const initReader = initialRes.body.getReader();
+      await initReader.read();
+      await initReader.cancel("simulated mid-stream connection drop");
+      assert.equal(routeStreamCalls, 1);
+
+      // Unauthorized / expired / tampered / invalid checks must never call retrieveResponse
+      const noAuthRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal")
+      );
+      assert.equal(noAuthRes.status, 401);
+
+      const expiredCookie = `${LIVE_SESSION_COOKIE_NAME}=${createLiveSessionToken(
+        Date.now() - 4_000_000
+      ).token}`;
+      const expiredRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: expiredCookie },
+        })
+      );
+      assert.equal(expiredRes.status, 401);
+      const expiredJson = await expiredRes.json();
+      assert.match(expiredJson.error, /expired/i);
+
+      const tamperedRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: `${LIVE_SESSION_COOKIE_NAME}=forged.invalid_sig` },
+        })
+      );
+      assert.equal(tamperedRes.status, 401);
+
+      const badIdRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=../bad/id&requestedMode=fal", {
+          headers: { cookie: validCookie },
+        })
+      );
+      assert.equal(badIdRes.status, 400);
+      assert.equal(routeRetrieveCalls, 0);
+
+      // Authenticated recovery poll 1: still running
+      const poll1Res = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: validCookie, "x-forwarded-for": "198.51.100.33" },
+        })
+      );
+      assert.equal(poll1Res.status, 200);
+      const poll1Json = await poll1Res.json();
+      assert.equal(poll1Json.terminal, false);
+      assert.equal(poll1Json.snapshot.id, "resp_rec_999");
+      assert.equal(poll1Json.snapshot.status, "in_progress");
+
+      // Authenticated recovery poll 2: completed image recovered without starting new generation
+      const poll2Res = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: validCookie, "x-forwarded-for": "198.51.100.33" },
+        })
+      );
+      assert.equal(poll2Res.status, 200);
+      const poll2Json = await poll2Res.json();
+      assert.equal(poll2Json.terminal, true);
+      assert.equal(poll2Json.snapshot.status, "completed");
+      assert.equal(poll2Json.snapshot.artifacts[0].url, "https://fal.media/recovered-999.png");
+      assert.equal(poll2Json.snapshot.is_mock, false);
+      assert.equal(routeStreamCalls, 1, "Recovery must never trigger another streamTurn generation");
+      assert.equal(routeAnswerCalls, 0);
+      assert.equal(routeRetrieveCalls, 2);
+
+      // Revoked session is rejected on /api/agent/status
+      const logoutRes = await logoutPost(
+        new Request("https://example.vercel.app/api/auth/lock", {
+          method: "POST",
+          headers: { cookie: validCookie },
+        })
+      );
+      assert.equal(logoutRes.status, 200);
+      const revokedRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: validCookie },
+        })
+      );
+      assert.equal(revokedRes.status, 401);
+      assert.equal(routeRetrieveCalls, 2);
+
+      // Public Mock Mode server rejects requestedMode=fal with 403, and allows mock response recovery
+      process.env.STUDIOFLOW_PROVIDER = "mock";
+      const mockForbidFalRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { "x-forwarded-for": "198.51.100.34" },
+        })
+      );
+      assert.equal(mockForbidFalRes.status, 403);
+
+      const mockStreamRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.34" },
+          body: JSON.stringify({
+            input: "Cinematic sunlit greenhouse with mist in 16:9 lighting",
+            outputMode: "image",
+            requestedMode: "mock",
+            idempotencyKey: "idem_mock_rec_32",
+          }),
+        })
+      );
+      assert.equal(mockStreamRes.status, 200);
+      const mockStreamText = await mockStreamRes.text();
+      const mockIdMatch = mockStreamText.match(/"id":"(mock_resp_[^"]+)"/);
+      assert.ok(mockIdMatch, "Expected mock responseId in SSE stream");
+      const mockRecRes = await statusGet(
+        new Request(
+          `https://example.vercel.app/api/agent/status?responseId=${encodeURIComponent(mockIdMatch[1])}&requestedMode=mock`,
+          { headers: { "x-forwarded-for": "198.51.100.34" } }
+        )
+      );
+      assert.equal(mockRecRes.status, 200);
+      const mockRecJson = await mockRecRes.json();
+      assert.equal(mockRecJson.terminal, true);
+      assert.equal(mockRecJson.snapshot.status, "completed");
+      assert.equal(mockRecJson.snapshot.is_mock, true);
+
+      const mockMissingRes = await statusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=mock_resp_missing&requestedMode=mock", {
+          headers: { "x-forwarded-for": "198.51.100.34" },
+        })
+      );
+      assert.equal(mockMissingRes.status, 404);
+
+      // Verify GET /api/agent/status returns HTTP 429 when Upstash rate limit is exceeded
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token";
+      for (const k of [...redisStore.keys()]) {
+        if (!k.startsWith("sf:auth:")) redisStore.delete(k);
+      }
+      const prevRateMax = process.env.STUDIOFLOW_RATE_LIMIT_MAX;
+      try {
+        process.env.STUDIOFLOW_RATE_LIMIT_MAX = "1";
+        cache.delete(rateLimitFile);
+        cache.delete(guardFile);
+        cache.delete(statusRouteFile);
+        const { GET: limitedStatusGet } = loadTsModule("src/app/api/agent/status/route.ts");
+        const rateCookie = `${LIVE_SESSION_COOKIE_NAME}=${createLiveSessionToken().token}`;
+        const firstAllowed = await limitedStatusGet(
+          new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+            headers: { cookie: rateCookie, "x-forwarded-for": "198.51.100.39" },
+          })
+        );
+        assert.equal(firstAllowed.status, 200);
+        const secondRateLimited = await limitedStatusGet(
+          new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+            headers: { cookie: rateCookie, "x-forwarded-for": "198.51.100.39" },
+          })
+        );
+        assert.equal(secondRateLimited.status, 429);
+        assert.ok(secondRateLimited.headers.get("retry-after"));
+        assert.equal(routeRetrieveCalls, 3);
+      } finally {
+        if (prevRateMax === undefined) delete process.env.STUDIOFLOW_RATE_LIMIT_MAX;
+        else process.env.STUDIOFLOW_RATE_LIMIT_MAX = prevRateMax;
+      }
+
+      // Rate-limit / fail-closed check on /api/agent/status when Upstash is missing in Live production
+      const freshValidCookie = `${LIVE_SESSION_COOKIE_NAME}=${createLiveSessionToken().token}`;
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      cache.delete(rateLimitFile);
+      cache.delete(guardFile);
+      cache.delete(statusRouteFile);
+      const { GET: noUpstashStatusGet } = loadTsModule("src/app/api/agent/status/route.ts");
+      const missingUpstashStatus = await noUpstashStatusGet(
+        new Request("https://example.vercel.app/api/agent/status?responseId=resp_rec_999&requestedMode=fal", {
+          headers: { cookie: freshValidCookie },
+        })
+      );
+      assert.equal(missingUpstashStatus.status, 503);
+
+      // Verify CreativeWorkspace + studio-state recovery wiring and message contract
+      const workspaceSource = nodeFs.readFileSync(
+        nodePath.resolve(process.cwd(), "src/components/CreativeWorkspace.tsx"),
+        "utf8"
+      );
+      const studioStateSource = nodeFs.readFileSync(
+        nodePath.resolve(process.cwd(), "src/lib/studio-state.ts"),
+        "utf8"
+      );
+      assert.match(studioStateSource, /\/api\/agent\/status\?/);
+      assert.match(studioStateSource, /RECOVERY_MAX_ATTEMPTS\s*=\s*12/);
+      assert.match(studioStateSource, /RECOVERY_POLL_INTERVAL_MS\s*=\s*4000/);
+      assert.match(
+        studioStateSource,
+        /Unable to recover the generation\. Your prompt has been saved — you can retry\./
+      );
+      assert.match(workspaceSource, /pollRecoveredResponse/);
+      assert.match(workspaceSource, /RECOVERY_MAX_ATTEMPTS/);
+      assert.match(workspaceSource, /RECOVERY_POLL_INTERVAL_MS/);
+      assert.match(workspaceSource, /FINAL_RECOVERY_FAILURE_MESSAGE/);
+      assert.doesNotMatch(
+        workspaceSource,
+        /const exhaustedMsg\s*=\s*fallbackError/
+      );
+    } finally {
+      for (const [p, entry] of savedCache.entries()) {
+        if (entry) cache.set(p, entry);
+        else cache.delete(p);
+      }
+      globalThis.fetch = prevFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  await test("33", "Client recovery enforces 12x4s budget, stops on terminal/401/429, preserves prompt, and keeps Retry explicit", async () => {
+    const nodeFs = require("node:fs");
+    const nodePath = require("node:path");
+
+    assert.equal(RECOVERY_MAX_ATTEMPTS, 12);
+    assert.equal(RECOVERY_POLL_INTERVAL_MS, 4000);
+    assert.equal(
+      FINAL_RECOVERY_FAILURE_MESSAGE,
+      "Unable to recover the generation. Your prompt has been saved — you can retry."
+    );
+
+    // 1. Exhaustion after max 12 attempts at 4000ms interval with zero POST /api/agent calls and preserved responseId + prompt
+    const requests = [];
+    const waitCalls = [];
+    const seenSnapshots = [];
+    const exhaustedOutcome = await pollRecoveredResponse({
+      responseId: "resp_preserve_12",
+      requestedMode: "fal",
+      fetchFn: async (url, init) => {
+        const u = String(url);
+        assert.doesNotMatch(u, /\/api\/agent(\?|$)/, "Recovery must never call POST /api/agent");
+        assert.match(u, /responseId=resp_preserve_12/);
+        assert.match(u, /requestedMode=fal/);
+        assert.equal(init?.method, "GET");
+        requests.push(u);
+        return new Response(
+          JSON.stringify({
+            terminal: false,
+            snapshot: {
+              id: "resp_preserve_12",
+              status: "in_progress",
+              phase: "generating",
+              output_text: "",
+              artifacts: [],
+              pending_inputs: [],
+              operations: [],
+              provider: "fal",
+              is_mock: false,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      },
+      waitFn: async (ms) => {
+        waitCalls.push(ms);
+        return true;
+      },
+      onSnapshot: (snap) => seenSnapshots.push(snap),
+    });
+
+    assert.equal(requests.length, 12);
+    assert.equal(seenSnapshots.length, 12);
+    assert.equal(waitCalls.length, 11);
+    assert.ok(waitCalls.every((ms) => ms === 4000), "Expected every retry delay to be 4000ms");
+    assert.equal(exhaustedOutcome.status, "incomplete");
+    assert.equal(exhaustedOutcome.message, FINAL_RECOVERY_FAILURE_MESSAGE);
+
+    // Confirm prompt preservation & Retry button contract on assistant message after exhaustion
+    const originalPrompt = "Cinematic obsidian botanical conservatory at dawn";
+    const msgsAfterExhaustion = markStreamIncomplete(
+      [
+        { id: "u33", role: "user", text: originalPrompt },
+        {
+          id: "a33",
+          role: "assistant",
+          text: "Working...",
+          status: "in_progress",
+          pending: true,
+          responseId: "resp_preserve_12",
+          prompt: originalPrompt,
+        },
+      ],
+      "a33",
+      exhaustedOutcome.message
+    );
+    assert.equal(msgsAfterExhaustion[1].pending, false);
+    assert.equal(msgsAfterExhaustion[1].status, "incomplete");
+    assert.equal(msgsAfterExhaustion[1].errorText, FINAL_RECOVERY_FAILURE_MESSAGE);
+    assert.equal(msgsAfterExhaustion[1].prompt, originalPrompt);
+
+    // 2. Stops immediately on terminal response without waiting for remaining polls
+    let termPolls = 0;
+    const termWaits = [];
+    const terminalOutcome = await pollRecoveredResponse({
+      responseId: "resp_term_12",
+      requestedMode: "fal",
+      fetchFn: async () => {
+        termPolls += 1;
+        if (termPolls === 1) {
+          return new Response(
+            JSON.stringify({
+              terminal: false,
+              snapshot: { id: "resp_term_12", status: "in_progress", provider: "fal", is_mock: false },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            terminal: true,
+            snapshot: {
+              id: "resp_term_12",
+              status: "completed",
+              phase: "completed",
+              output_text: "Done",
+              artifacts: [{ id: "art_t", kind: "image", url: "https://fal.media/t.png", is_mock: false, provider: "fal" }],
+              provider: "fal",
+              is_mock: false,
+            },
+          }),
+          { status: 200 }
+        );
+      },
+      waitFn: async (ms) => {
+        termWaits.push(ms);
+        return true;
+      },
+    });
+    assert.equal(termPolls, 2);
+    assert.equal(termWaits.length, 1);
+    assert.equal(terminalOutcome.status, "terminal");
+    assert.equal(terminalOutcome.snapshotStatus, "completed");
+
+    // 3. Stops immediately on HTTP 429 rate limiting without hammering or triggering POST /api/agent
+    let ratePolls = 0;
+    let ratePostCount = 0;
+    const rateOutcome = await pollRecoveredResponse({
+      responseId: "resp_429_12",
+      requestedMode: "fal",
+      fetchFn: async (url, init) => {
+        if (init?.method === "POST") ratePostCount += 1;
+        ratePolls += 1;
+        return new Response(
+          JSON.stringify({ error: "Rate limit exceeded. Too many requests in a short window." }),
+          { status: 429, headers: { "retry-after": "60", "content-type": "application/json" } }
+        );
+      },
+      waitFn: async () => true,
+    });
+    assert.equal(ratePolls, 1);
+    assert.equal(ratePostCount, 0);
+    assert.equal(rateOutcome.status, "rate_limited");
+    assert.match(rateOutcome.message, /Rate limit exceeded/i);
+
+    // 4. Stops immediately on HTTP 401 authentication failure
+    let authPolls = 0;
+    const authOutcome = await pollRecoveredResponse({
+      responseId: "resp_401_12",
+      requestedMode: "fal",
+      fetchFn: async () => {
+        authPolls += 1;
+        return new Response(
+          JSON.stringify({ error: "Your Live Mode session expired or was locked." }),
+          { status: 401, headers: { "content-type": "application/json" } }
+        );
+      },
+      waitFn: async () => true,
+    });
+    assert.equal(authPolls, 1);
+    assert.equal(authOutcome.status, "unauthorized");
+
+    // 5. Explicit Retry only triggers submitPrompt on user click inside CreativeThread
+    const threadSource = nodeFs.readFileSync(
+      nodePath.resolve(process.cwd(), "src/components/CreativeThread.tsx"),
+      "utf8"
+    );
+    const workspaceSource = nodeFs.readFileSync(
+      nodePath.resolve(process.cwd(), "src/components/CreativeWorkspace.tsx"),
+      "utf8"
+    );
+    assert.match(threadSource, /className="error-retry-btn"[\s\S]*onClick=\{\(\) => onRetryPrompt\(message\.prompt!\)\}/);
+    const recoverStart = workspaceSource.indexOf("async function recoverResponse");
+    const consumeStart = workspaceSource.indexOf("async function consumeStream");
+    assert.ok(recoverStart !== -1 && consumeStart > recoverStart);
+    const recoverBody = workspaceSource.slice(recoverStart, consumeStart);
+    assert.doesNotMatch(recoverBody, /submitPrompt|fetch\(["']\/api\/agent["']/);
+  });
+
+  console.log(`PASSED ${results.length}/33 tests:`);
   for (const r of results) {
     console.log(`  [${r.status}] ${r.id}: ${r.name}`);
   }

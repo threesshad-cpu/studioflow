@@ -1,35 +1,37 @@
 import crypto from "node:crypto";
 import { NextRequest } from "next/server";
 import { z } from "zod";
+import { getAgentProvider, ProviderConfigError } from "@/lib/agent-provider";
 import {
-  getAgentProvider,
-  getProviderSelection,
-  ProviderConfigError,
-  type ProviderMode,
-} from "@/lib/agent-provider";
-import { extractSdkErrorDetails, sanitizeMessage } from "@/lib/fal-health";
-import {
-  isLiveAccessAuthConfigured,
-  verifyRequestLiveSessionWithRevocation,
-} from "@/lib/live-auth";
+  acquireAgentRateLimit,
+  authorizeAgentRequest,
+  SAFE_ID_PATTERN,
+  safeAgentError,
+} from "@/lib/agent-request-guard";
 import { logServerEvent } from "@/lib/logger";
-import {
-  getRateLimiter,
-  hashClientIdentifier,
-  resolveTrustedClientIp,
-} from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// 60s aligns with Vercel Hobby/Pro serverless limits without assuming 300s Fluid Compute.
+export const maxDuration = 60;
 
 const MAX_REQUEST_BYTES = 32 * 1024;
-const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
-const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const DEFAULT_REQUEST_TIMEOUT_MS = 50_000;
+const MAX_REQUEST_TIMEOUT_MS = 55_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 
 function getRequestTimeoutMs(): number {
   const raw = Number(process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS);
-  if (!Number.isFinite(raw) || raw < 5_000 || raw > 300_000) {
+  if (!Number.isFinite(raw) || raw < 50 || raw > MAX_REQUEST_TIMEOUT_MS) {
     return DEFAULT_REQUEST_TIMEOUT_MS;
+  }
+  return Math.floor(raw);
+}
+
+function getHeartbeatIntervalMs(): number {
+  const raw = Number(process.env.STUDIOFLOW_HEARTBEAT_INTERVAL_MS);
+  if (!Number.isFinite(raw) || raw < 20 || raw > 30_000) {
+    return DEFAULT_HEARTBEAT_INTERVAL_MS;
   }
   return Math.floor(raw);
 }
@@ -85,24 +87,6 @@ const answerRequestSchema = z
   .strict();
 
 const requestSchema = z.union([promptRequestSchema, answerRequestSchema]);
-
-function safeError(error: unknown): { message: string; httpStatus?: number; errorCode?: string } {
-  const { httpStatus, errorCode, detail } = extractSdkErrorDetails(error);
-  if (detail && httpStatus) {
-    return { message: `HTTP ${httpStatus}: ${detail}`, httpStatus, errorCode };
-  }
-  if (detail) {
-    return { message: detail, httpStatus, errorCode };
-  }
-  if (error instanceof Error) {
-    return {
-      message: sanitizeMessage(error.message) ?? "The agent request failed. Please try again.",
-      httpStatus,
-      errorCode,
-    };
-  }
-  return { message: "The agent request failed. Please try again." };
-}
 
 export async function POST(request: NextRequest) {
   const requestId = crypto.randomUUID();
@@ -173,159 +157,34 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let serverSelection;
-  try {
-    serverSelection = getProviderSelection();
-  } catch (error) {
-    const message =
-      error instanceof ProviderConfigError
-        ? error.message
-        : "Agent provider configuration is invalid.";
-    logServerEvent({
-      timestamp: new Date().toISOString(),
-      requestId,
-      operation,
-      startedAt,
-      completedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAtMs,
-      status: "error",
-      httpStatus: 500,
-      errorClass: "provider_config_error",
-    });
-    return Response.json(
-      { error: message },
-      { status: 500, headers: { "X-Request-Id": requestId } }
-    );
-  }
+  const auth = await authorizeAgentRequest({
+    request,
+    requestedMode: payload.requestedMode,
+    requestId,
+    operation,
+    startedAt,
+    startedAtMs,
+  });
+  if (!auth.ok) return auth.response;
+  const effectiveMode = auth.effectiveMode;
 
-  const requestedMode = payload.requestedMode;
-  if (serverSelection.mode === "mock" && requestedMode === "fal") {
-    logServerEvent({
-      timestamp: new Date().toISOString(),
-      requestId,
-      operation,
-      provider: "mock",
-      startedAt,
-      completedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAtMs,
-      status: "rejected",
-      httpStatus: 403,
-      errorClass: "live_mode_disabled",
-    });
-    return Response.json(
-      { error: "Live fal.ai Mode is disabled on this server." },
-      { status: 403, headers: { "X-Request-Id": requestId } }
-    );
-  }
-
-  const effectiveMode: ProviderMode =
-    requestedMode === "mock" ? "mock" : serverSelection.mode;
-
-  if (effectiveMode === "fal") {
-    if (!isLiveAccessAuthConfigured()) {
-      logServerEvent({
-        timestamp: new Date().toISOString(),
-        requestId,
-        operation,
-        provider: "fal",
-        startedAt,
-        completedAt: new Date().toISOString(),
-        durationMs: Date.now() - startedAtMs,
-        status: "rejected",
-        httpStatus: 503,
-        errorClass: "live_auth_unconfigured",
-      });
-      return Response.json(
-        {
-          error:
-            "Live generation is disabled because Live Mode access authentication is not configured on the server.",
-        },
-        { status: 503, headers: { "X-Request-Id": requestId } }
-      );
-    }
-
-    const session = await verifyRequestLiveSessionWithRevocation(request);
-    if (!session.valid) {
-      if (session.reason === "revocation_unavailable") {
-        logServerEvent({
-          timestamp: new Date().toISOString(),
-          requestId,
-          operation,
-          provider: "fal",
-          startedAt,
-          completedAt: new Date().toISOString(),
-          durationMs: Date.now() - startedAtMs,
-          status: "rejected",
-          httpStatus: 503,
-          errorClass: "session_revocation_unavailable",
-        });
-        return Response.json(
-          {
-            error:
-              "Live generation is temporarily unavailable because session verification store (Upstash Redis) is not reachable.",
-          },
-          { status: 503, headers: { "X-Request-Id": requestId } }
-        );
-      }
-
-      const errorClass =
-        session.reason === "expired"
-          ? "live_session_expired"
-          : session.reason === "revoked"
-            ? "live_session_revoked"
-            : "unauthorized_live_access";
-      logServerEvent({
-        timestamp: new Date().toISOString(),
-        requestId,
-        operation,
-        provider: "fal",
-        startedAt,
-        completedAt: new Date().toISOString(),
-        durationMs: Date.now() - startedAtMs,
-        status: "rejected",
-        httpStatus: 401,
-        errorClass,
-      });
-      return Response.json(
-        {
-          error:
-            session.reason === "expired" || session.reason === "revoked"
-              ? "Your Live Mode session expired or was locked. Please unlock Live Mode again."
-              : "Authentication required to use Live fal.ai Mode.",
-        },
-        { status: 401, headers: { "X-Request-Id": requestId } }
-      );
-    }
-  }
-
-  const isProductionFal = process.env.NODE_ENV === "production" && effectiveMode === "fal";
-  const limiter = getRateLimiter();
-  if (isProductionFal && !limiter) {
-    logServerEvent({
-      timestamp: new Date().toISOString(),
-      requestId,
-      operation,
-      provider: effectiveMode,
-      startedAt,
-      completedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedAtMs,
-      status: "rejected",
-      httpStatus: 503,
-      errorClass: "rate_limiter_unconfigured",
-    });
-    return Response.json(
-      {
-        error:
-          "Live generation is disabled in production until distributed rate limiting (Upstash Redis) is configured.",
-      },
-      { status: 503, headers: { "X-Request-Id": requestId } }
-    );
-  }
+  const rateLimit = await acquireAgentRateLimit({
+    request,
+    effectiveMode,
+    idempotencyKey: payload.idempotencyKey,
+    requestId,
+    operation,
+    startedAt,
+    startedAtMs,
+  });
+  if (!rateLimit.ok) return rateLimit.response;
+  const { limiter, clientId, release: releaseLimit } = rateLimit;
 
   let provider;
   try {
     provider = await getAgentProvider(effectiveMode);
   } catch (error) {
+    await releaseLimit().catch(() => {});
     const message =
       error instanceof ProviderConfigError
         ? error.message
@@ -347,61 +206,42 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const clientId = hashClientIdentifier(resolveTrustedClientIp(request.headers));
-  const idempotencyKey = payload.idempotencyKey;
-
-  let releaseLimit: () => Promise<void> = async () => {};
-  if (limiter) {
-    try {
-      const decision = await limiter.acquire({
-        clientId,
-        idempotencyKey,
-        isProductionFal,
-      });
-      if (!decision.allowed) {
-        logServerEvent({
-          timestamp: new Date().toISOString(),
-          requestId,
-          operation,
-          provider: provider.mode,
-          startedAt,
-          completedAt: new Date().toISOString(),
-          durationMs: Date.now() - startedAtMs,
-          status: "rate_limited",
-          httpStatus: decision.status,
-          rateLimitEvent: decision.reason,
-        });
-        return Response.json(
-          { error: decision.message },
-          {
-            status: decision.status,
-            headers: {
-              "X-Request-Id": requestId,
-              "Retry-After": String(decision.retryAfterSeconds),
-            },
-          }
-        );
-      }
-      releaseLimit = decision.release;
-    } catch {
-      if (isProductionFal) {
-        return Response.json(
-          { error: "Rate limiter unavailable; failing closed to protect generation quota." },
-          { status: 503, headers: { "X-Request-Id": requestId } }
-        );
-      }
-    }
-  }
-
   const timeoutMs = getRequestTimeoutMs();
+  const heartbeatMs = getHeartbeatIntervalMs();
   const requestController = new AbortController();
-  const onParentAbort = () => requestController.abort(request.signal.reason);
+  let timedOut = false;
+  let clientDisconnected = false;
+  let streamClosed = false;
+  let terminated = false;
+  let heartbeatHandle: ReturnType<typeof setInterval> | null = null;
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+  const cleanupTimers = () => {
+    if (heartbeatHandle) {
+      clearInterval(heartbeatHandle);
+      heartbeatHandle = null;
+    }
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = null;
+    }
+  };
+
+  const onParentAbort = () => {
+    if (!timedOut) clientDisconnected = true;
+    cleanupTimers();
+    requestController.abort(request.signal.reason);
+  };
+
   if (request.signal.aborted) {
+    clientDisconnected = true;
     requestController.abort(request.signal.reason);
   } else {
     request.signal.addEventListener("abort", onParentAbort, { once: true });
   }
-  const timeoutHandle = setTimeout(() => {
+
+  timeoutHandle = setTimeout(() => {
+    timedOut = true;
     requestController.abort(new DOMException("Request timed out", "AbortError"));
   }, timeoutMs);
 
@@ -410,13 +250,35 @@ export async function POST(request: NextRequest) {
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      let terminated = false;
-      const send = (event: string, data: unknown) => {
-        if (terminated) return;
-        controller.enqueue(
-          encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-        );
+      const safeEnqueue = (rawChunk: string): boolean => {
+        if (terminated || streamClosed || clientDisconnected) return false;
+        try {
+          controller.enqueue(encoder.encode(rawChunk));
+          return true;
+        } catch {
+          streamClosed = true;
+          return false;
+        }
       };
+
+      const send = (event: string, data: unknown): boolean => {
+        return safeEnqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const safeClose = () => {
+        if (streamClosed) return;
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed
+        }
+      };
+
+      heartbeatHandle = setInterval(() => {
+        safeEnqueue(": keepalive\n\n");
+      }, heartbeatMs);
+      heartbeatHandle.unref?.();
 
       try {
         const iterator =
@@ -426,7 +288,7 @@ export async function POST(request: NextRequest) {
                 conversation: payload.conversation,
                 aspectRatio: payload.aspectRatio,
                 outputMode: payload.outputMode,
-                idempotencyKey,
+                idempotencyKey: payload.idempotencyKey,
                 timeoutMs,
                 signal: requestController.signal,
               })
@@ -435,19 +297,53 @@ export async function POST(request: NextRequest) {
                 inputRequestId: payload.inputRequestId,
                 answer: payload.answer,
                 conversation: payload.conversation,
-                idempotencyKey,
+                idempotencyKey: payload.idempotencyKey,
                 timeoutMs,
                 signal: requestController.signal,
               });
 
         for await (const snapshot of iterator) {
-          if (requestController.signal.aborted) break;
+          if (requestController.signal.aborted || clientDisconnected || streamClosed) break;
           if (snapshot.model) lastModel = snapshot.model;
           // Each update is a complete response snapshot, not a text delta.
           send("snapshot", snapshot);
         }
 
-        if (!requestController.signal.aborted) {
+        if (timedOut) {
+          send("failure", {
+            error: "Generation stream timed out before completion. Checking for result…",
+            code: "stream_timeout",
+            recoverable: true,
+            requestId,
+          });
+          terminated = true;
+          logServerEvent({
+            timestamp: new Date().toISOString(),
+            requestId,
+            operation,
+            provider: provider.mode,
+            model: lastModel,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startedAtMs,
+            status: "error",
+            httpStatus: 504,
+            errorClass: "ServerTimeout",
+          });
+        } else if (clientDisconnected || requestController.signal.aborted) {
+          terminated = true;
+          logServerEvent({
+            timestamp: new Date().toISOString(),
+            requestId,
+            operation,
+            provider: provider.mode,
+            model: lastModel,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startedAtMs,
+            status: "aborted",
+          });
+        } else {
           send("done", { ok: true, requestId });
           terminated = true;
           if (limiter) await limiter.recordSuccess(clientId).catch(() => {});
@@ -463,26 +359,34 @@ export async function POST(request: NextRequest) {
             status: "ok",
             httpStatus: 200,
           });
-        } else {
-          terminated = true;
-          logServerEvent({
-            timestamp: new Date().toISOString(),
-            requestId,
-            operation,
-            provider: provider.mode,
-            model: lastModel,
-            startedAt,
-            completedAt: new Date().toISOString(),
-            durationMs: Date.now() - startedAtMs,
-            status: "aborted",
-          });
         }
       } catch (error) {
-        const isAbort =
+        if (timedOut) {
+          send("failure", {
+            error: "Generation stream timed out before completion. Checking for result…",
+            code: "stream_timeout",
+            recoverable: true,
+            requestId,
+          });
+          terminated = true;
+          logServerEvent({
+            timestamp: new Date().toISOString(),
+            requestId,
+            operation,
+            provider: provider.mode,
+            model: lastModel,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startedAtMs,
+            status: "error",
+            httpStatus: 504,
+            errorClass: "ServerTimeout",
+          });
+        } else if (
+          clientDisconnected ||
           requestController.signal.aborted ||
-          (error instanceof DOMException && error.name === "AbortError");
-
-        if (isAbort) {
+          (error instanceof DOMException && error.name === "AbortError")
+        ) {
           terminated = true;
           logServerEvent({
             timestamp: new Date().toISOString(),
@@ -495,39 +399,37 @@ export async function POST(request: NextRequest) {
             durationMs: Date.now() - startedAtMs,
             status: "aborted",
           });
-          return;
+        } else {
+          const safe = safeAgentError(error);
+          if (limiter) await limiter.recordFailure(clientId).catch(() => {});
+          logServerEvent({
+            timestamp: new Date().toISOString(),
+            requestId,
+            operation,
+            provider: provider.mode,
+            model: lastModel,
+            startedAt,
+            completedAt: new Date().toISOString(),
+            durationMs: Date.now() - startedAtMs,
+            status: "error",
+            httpStatus: safe.httpStatus ?? 500,
+            errorClass: error instanceof Error ? error.name : "UnknownError",
+            errorCode: safe.errorCode,
+          });
+          send("failure", { error: safe.message, requestId });
+          terminated = true;
         }
-
-        const safe = safeError(error);
-        if (limiter) await limiter.recordFailure(clientId).catch(() => {});
-        logServerEvent({
-          timestamp: new Date().toISOString(),
-          requestId,
-          operation,
-          provider: provider.mode,
-          model: lastModel,
-          startedAt,
-          completedAt: new Date().toISOString(),
-          durationMs: Date.now() - startedAtMs,
-          status: "error",
-          httpStatus: safe.httpStatus ?? 500,
-          errorClass: error instanceof Error ? error.name : "UnknownError",
-          errorCode: safe.errorCode,
-        });
-        send("failure", { error: safe.message, requestId });
-        terminated = true;
       } finally {
-        clearTimeout(timeoutHandle);
+        cleanupTimers();
         request.signal.removeEventListener("abort", onParentAbort);
         await releaseLimit().catch(() => {});
-        try {
-          controller.close();
-        } catch {
-          // Stream already closed
-        }
+        safeClose();
       }
     },
     cancel() {
+      clientDisconnected = true;
+      streamClosed = true;
+      cleanupTimers();
       requestController.abort(new DOMException("Client disconnected", "AbortError"));
     },
   });

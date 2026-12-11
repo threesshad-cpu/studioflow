@@ -1,5 +1,5 @@
 import type { AgentAnswer } from "@fal-ai/client";
-import type { AgentProvider } from "@/lib/agent-provider";
+import type { AgentProvider, AgentSnapshot } from "@/lib/agent-provider";
 
 type AssetKey =
   | "perfume"
@@ -23,6 +23,16 @@ type ConversationMemory = {
 
 const pendingContexts = new Map<string, MockContext>();
 const conversationMemories = new Map<string, ConversationMemory>();
+const mockResponseStore = new Map<string, AgentSnapshot>();
+
+function saveMockSnapshot(snapshot: AgentSnapshot): AgentSnapshot {
+  if (mockResponseStore.size > 100) {
+    const oldestKey = mockResponseStore.keys().next().value;
+    if (oldestKey) mockResponseStore.delete(oldestKey);
+  }
+  mockResponseStore.set(snapshot.id, snapshot);
+  return snapshot;
+}
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
@@ -199,7 +209,7 @@ export function createMockProvider(): AgentProvider {
       const previous = conversation ? conversationMemories.get(conversation) : undefined;
 
       if (/\[simulate-error\]/i.test(input)) {
-        yield {
+        yield saveMockSnapshot({
           id: responseId,
           status: "queued",
           output_text: "[Development Mock — Not a real AI generation] Queuing simulated request…",
@@ -212,9 +222,9 @@ export function createMockProvider(): AgentProvider {
           sequence_number: 1,
           provider: "mock",
           is_mock: true,
-        };
+        });
         await delay(300, signal);
-        yield {
+        yield saveMockSnapshot({
           id: responseId,
           status: "failed",
           output_text:
@@ -236,11 +246,11 @@ export function createMockProvider(): AgentProvider {
           sequence_number: 2,
           provider: "mock",
           is_mock: true,
-        };
+        });
         return;
       }
 
-      yield {
+      yield saveMockSnapshot({
         id: responseId,
         status: "queued",
         output_text: "[Development Mock — Not a real AI generation] Preparing creative plan…",
@@ -263,7 +273,7 @@ export function createMockProvider(): AgentProvider {
         sequence_number: 1,
         provider: "mock",
         is_mock: true,
-      };
+      });
 
       await delay(300, signal);
 
@@ -275,7 +285,7 @@ export function createMockProvider(): AgentProvider {
         });
         const inputRequestId = `mock_req_${crypto.randomUUID().slice(0, 8)}`;
 
-        yield {
+        yield saveMockSnapshot({
           id: responseId,
           status: "in_progress",
           output_text:
@@ -350,11 +360,11 @@ export function createMockProvider(): AgentProvider {
           sequence_number: 2,
           provider: "mock",
           is_mock: true,
-        };
+        });
         return;
       }
 
-      yield {
+      yield saveMockSnapshot({
         id: responseId,
         status: "in_progress",
         output_text:
@@ -402,7 +412,7 @@ export function createMockProvider(): AgentProvider {
         sequence_number: 2,
         provider: "mock",
         is_mock: true,
-      };
+      });
 
       await delay(450, signal);
 
@@ -420,7 +430,7 @@ export function createMockProvider(): AgentProvider {
         ? `Demo Mode — Simulated Generation\n\nFollow-up refinement (turn ${turnCount}) applied on top of "${previous.lastPrompt}": "${input}".\n\nSimulated local demo preview delivered — zero external AI API calls were made.`
         : `Demo Mode — Simulated Generation\n\nHere is a simulated local demo preview for: "${input}". Every output is clearly marked as a local demo asset with zero external AI calls.`;
 
-      yield {
+      const finalSnapshot: AgentSnapshot = {
         id: responseId,
         status: "completed",
         output_text: responseText,
@@ -449,6 +459,7 @@ export function createMockProvider(): AgentProvider {
         provider: "mock",
         is_mock: true,
       };
+      yield saveMockSnapshot(finalSnapshot);
     },
 
     async *answerInput({ responseId, answer, conversation, signal }) {
@@ -458,7 +469,7 @@ export function createMockProvider(): AgentProvider {
       const previous = conversationMemories.get(conversationId);
       const summary = formatAnswerSummary(answer);
 
-      yield {
+      yield saveMockSnapshot({
         id: responseId,
         status: "in_progress",
         output_text: `Demo Mode — Simulated Generation: Direction received (${summary}). Preparing simulated demo output…`,
@@ -484,7 +495,7 @@ export function createMockProvider(): AgentProvider {
         sequence_number: 3,
         provider: "mock",
         is_mock: true,
-      };
+      });
 
       await delay(400, signal);
 
@@ -508,7 +519,7 @@ export function createMockProvider(): AgentProvider {
         turnCount,
       });
 
-      yield {
+      yield saveMockSnapshot({
         id: responseId,
         status: "completed",
         output_text: `Demo Mode — Simulated Generation\n\nDelivered simulated local demo output for "${ctx?.prompt ?? "your prompt"}" with direction: ${summary}. You can inspect the asset, download it, or send a follow-up prompt.`,
@@ -536,7 +547,11 @@ export function createMockProvider(): AgentProvider {
         sequence_number: 4,
         provider: "mock",
         is_mock: true,
-      };
+      });
+    },
+
+    async retrieveResponse({ responseId }) {
+      return mockResponseStore.get(responseId) ?? null;
     },
   };
 }

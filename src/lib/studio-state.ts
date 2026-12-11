@@ -444,4 +444,140 @@ export async function downloadMediaAsset(
   }
 }
 
+export const RECOVERY_MAX_ATTEMPTS = 12;
+export const RECOVERY_POLL_INTERVAL_MS = 4000;
+export const FINAL_RECOVERY_FAILURE_MESSAGE =
+  "Unable to recover the generation. Your prompt has been saved — you can retry.";
+
+export type RecoveryPollOutcome =
+  | { status: "aborted" }
+  | { status: "terminal"; snapshot: Record<string, unknown>; snapshotStatus: string }
+  | { status: "unauthorized"; message: string }
+  | { status: "rate_limited"; message: string }
+  | { status: "incomplete"; message: string };
+
+function defaultWaitWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function pollRecoveredResponse(options: {
+  responseId: string;
+  requestedMode: "mock" | "fal";
+  signal?: AbortSignal;
+  maxAttempts?: number;
+  pollIntervalMs?: number;
+  fetchFn?: typeof fetch;
+  waitFn?: (ms: number, signal?: AbortSignal) => Promise<boolean>;
+  onSnapshot?: (snapshot: Record<string, unknown>) => void;
+}): Promise<RecoveryPollOutcome> {
+  const {
+    responseId,
+    requestedMode,
+    signal,
+    maxAttempts = RECOVERY_MAX_ATTEMPTS,
+    pollIntervalMs = RECOVERY_POLL_INTERVAL_MS,
+    fetchFn = fetch,
+    waitFn = defaultWaitWithSignal,
+    onSnapshot,
+  } = options;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      return { status: "aborted" };
+    }
+    if (attempt > 0) {
+      const waited = await waitFn(pollIntervalMs, signal);
+      if (!waited || signal?.aborted) {
+        return { status: "aborted" };
+      }
+    }
+
+    const query = new URLSearchParams({
+      responseId,
+      requestedMode,
+    });
+
+    let statusRes: Response;
+    try {
+      statusRes = await fetchFn(`/api/agent/status?${query.toString()}`, {
+        method: "GET",
+        signal,
+      });
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return { status: "aborted" };
+      }
+      if (attempt + 1 < maxAttempts) {
+        continue;
+      }
+      return { status: "incomplete", message: FINAL_RECOVERY_FAILURE_MESSAGE };
+    }
+
+    const payload = (await statusRes.json().catch(() => ({}))) as {
+      snapshot?: Record<string, unknown>;
+      terminal?: boolean;
+      error?: string;
+    };
+
+    if (statusRes.status === 401) {
+      return {
+        status: "unauthorized",
+        message:
+          (typeof payload.error === "string" && payload.error.trim() ? payload.error : null) ||
+          "Live Mode session expired or unauthorized. Enter password to unlock.",
+      };
+    }
+
+    if (statusRes.status === 429) {
+      return {
+        status: "rate_limited",
+        message:
+          (typeof payload.error === "string" && payload.error.trim() ? payload.error : null) ||
+          "Rate limit reached while checking status. Your prompt has been saved — please wait a moment and retry.",
+      };
+    }
+
+    if (!statusRes.ok || !payload.snapshot) {
+      return {
+        status: "incomplete",
+        message:
+          (typeof payload.error === "string" && payload.error.trim() ? payload.error : null) ||
+          FINAL_RECOVERY_FAILURE_MESSAGE,
+      };
+    }
+
+    const snapshot = payload.snapshot;
+    onSnapshot?.(snapshot);
+
+    const snapshotStatus = typeof snapshot.status === "string" ? snapshot.status : "";
+    const isTerminalSnapshot =
+      Boolean(payload.terminal) ||
+      snapshot.phase === "waiting_for_input" ||
+      snapshotStatus === "completed" ||
+      snapshotStatus === "failed" ||
+      snapshotStatus === "incomplete" ||
+      snapshotStatus === "cancelled";
+
+    if (isTerminalSnapshot) {
+      return { status: "terminal", snapshot, snapshotStatus };
+    }
+  }
+
+  return { status: "incomplete", message: FINAL_RECOVERY_FAILURE_MESSAGE };
+}
+
+
 

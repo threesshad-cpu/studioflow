@@ -9,7 +9,9 @@ import { sanitizeMessage } from "@/lib/fal-health";
 export const FAL_AGENT_MODEL_LABEL = "fal-agent-sdk";
 
 type AgentLike = Pick<AgentClient, "stream"> & {
-  responses: Pick<AgentClient["responses"], "answer" | "stream">;
+  responses: Pick<AgentClient["responses"], "answer" | "stream"> & {
+    retrieve?: AgentClient["responses"]["retrieve"];
+  };
 };
 
 function extractOperations(snapshot: AgentResponseView): OperationProgress[] {
@@ -145,6 +147,18 @@ export function createFalProvider(
           yield toAgentSnapshot(snapshot, undefined, conversation);
         }
       }
+    },
+
+    async retrieveResponse({ responseId, timeoutMs, signal }) {
+      const agent = await getAgent();
+      if (typeof agent.responses.retrieve !== "function") {
+        throw new Error("Agent responses.retrieve is unavailable on the configured client.");
+      }
+      const view = await agent.responses.retrieve(responseId, {
+        signal,
+        ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
+      });
+      return toAgentSnapshot(view);
     },
   };
 }
