@@ -147,6 +147,11 @@ export function verifyLiveSessionToken(
     return { valid: false, reason: "invalid" };
   }
 
+  // Reject non-canonical base64url encodings (e.g. modified trailing padding bits)
+  if (providedSig.toString("base64url") !== sigB64) {
+    return { valid: false, reason: "invalid" };
+  }
+
   const expectedSig = signPayload(payloadB64, secret);
   if (
     providedSig.length !== expectedSig.length ||

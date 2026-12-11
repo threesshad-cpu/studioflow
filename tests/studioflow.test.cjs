@@ -907,13 +907,32 @@ async function runTests() {
       const validRes = verifyLiveSessionToken(issued.token, now + 60_000);
       assert.equal(validRes.valid, true);
 
-      // Tampered signature must fail
+      // Tampered signature must fail (mutate index 0 so all bits are digest bits, never trailing base64url padding bits)
       const [p, s] = issued.token.split(".");
-      const tamperedSig = `${p}.${s.slice(0, -1)}${s.endsWith("A") ? "B" : "A"}`;
+      const tamperedSig = `${p}.${s[0] === "A" ? "B" : "A"}${s.slice(1)}`;
       assert.deepEqual(verifyLiveSessionToken(tamperedSig, now + 60_000), {
         valid: false,
         reason: "invalid",
       });
+
+      // Trailing base64url padding-bit flip on a signature ending in "A" must also be rejected
+      const sigEndsWithACase = Buffer.from(
+        JSON.stringify({ v: 1, sub: "live-access", iat: 1_700_000_000, exp: 1_700_003_600, jti: "6997b4827fd03f6f3e95672f16656e6e" }),
+        "utf8"
+      ).toString("base64url");
+      const paddingHmac = require("node:crypto")
+        .createHmac("sha256", process.env.STUDIOFLOW_SESSION_SECRET)
+        .update(sigEndsWithACase, "utf8")
+        .digest()
+        .toString("base64url");
+      assert.equal(paddingHmac.endsWith("A"), true);
+      assert.deepEqual(
+        verifyLiveSessionToken(`${sigEndsWithACase}.${paddingHmac.slice(0, -1)}B`, now + 60_000),
+        {
+          valid: false,
+          reason: "invalid",
+        }
+      );
 
       // Expired token must fail
       assert.deepEqual(verifyLiveSessionToken(issued.token, issued.expiresAt + 1_000), {
@@ -2591,7 +2610,288 @@ async function runTests() {
     assert.doesNotMatch(recoverBody, /submitPrompt|fetch\(["']\/api\/agent["']/);
   });
 
-  console.log(`PASSED ${results.length}/33 tests:`);
+  await test("34", "Mocked completed fal image artifact renders accurately in FeaturedStage, AssetDock, and CreativeThread", async () => {
+    const nodePath = require("node:path");
+    const React = require("react");
+    const { renderToStaticMarkup } = require("react-dom/server");
+    const upstashUrl = "https://mock-upstash-e2e.example.test";
+
+    const falProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/fal-provider.ts");
+    const agentProviderFile = nodePath.resolve(process.cwd(), "src/lib/agent-provider.ts");
+    const guardFile = nodePath.resolve(process.cwd(), "src/lib/agent-request-guard.ts");
+    const rateLimitFile = nodePath.resolve(process.cwd(), "src/lib/rate-limit.ts");
+    const liveAuthFile = nodePath.resolve(process.cwd(), "src/lib/live-auth.ts");
+    const agentRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/route.ts");
+
+    const trackedPaths = [falProviderFile, agentProviderFile, guardFile, rateLimitFile, liveAuthFile, agentRouteFile];
+    const savedCache = new Map(trackedPaths.map((p) => [p, cache.get(p)]));
+
+    const prevFetch = globalThis.fetch;
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      STUDIOFLOW_PROVIDER: process.env.STUDIOFLOW_PROVIDER,
+      STUDIOFLOW_DISABLE_LIVE_FAL: process.env.STUDIOFLOW_DISABLE_LIVE_FAL,
+      STUDIOFLOW_ACCESS_PASSWORD: process.env.STUDIOFLOW_ACCESS_PASSWORD,
+      STUDIOFLOW_SESSION_SECRET: process.env.STUDIOFLOW_SESSION_SECRET,
+      FAL_KEY: process.env.FAL_KEY,
+      UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+      UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+    };
+
+    const redisStore = new Map();
+    const execRedis = (cmd) => {
+      if (!Array.isArray(cmd) || cmd.length === 0) return null;
+      const op = String(cmd[0]).toUpperCase();
+      if (op === "GET") return redisStore.get(String(cmd[1] ?? "")) ?? null;
+      if (op === "SET") {
+        const k = String(cmd[1] ?? "");
+        const upperArgs = cmd.slice(3).map((x) => String(x).toUpperCase());
+        if (upperArgs.includes("NX") && redisStore.has(k)) return null;
+        redisStore.set(k, String(cmd[2] ?? ""));
+        return "OK";
+      }
+      if (op === "INCR") {
+        const k = String(cmd[1] ?? "");
+        const next = Number(redisStore.get(k) ?? "0") + 1;
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "DECR") {
+        const k = String(cmd[1] ?? "");
+        const next = Math.max(0, Number(redisStore.get(k) ?? "0") - 1);
+        redisStore.set(k, String(next));
+        return next;
+      }
+      if (op === "EXPIRE" || op === "PEXPIRE") return redisStore.has(String(cmd[1] ?? "")) ? 1 : 0;
+      if (op === "TTL" || op === "PTTL") return redisStore.has(String(cmd[1] ?? "")) ? 60 : -2;
+      if (op === "DEL") return 1;
+      return "OK";
+    };
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      delete process.env.STUDIOFLOW_DISABLE_LIVE_FAL;
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "test-live-password-34";
+      process.env.STUDIOFLOW_SESSION_SECRET = "v".repeat(48);
+      process.env.FAL_KEY = "dummy_fal_key_e2e_mock";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock_upstash_token";
+
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (/fal\.(ai|run)/i.test(url)) {
+          throw new Error(`BLOCKED external fal network call during test: ${url}`);
+        }
+        if (url.startsWith(upstashUrl)) {
+          const parsedUrl = new URL(url);
+          if (parsedUrl.pathname.endsWith("/pipeline")) {
+            const cmds = JSON.parse(String(init?.body ?? "[]"));
+            return new Response(JSON.stringify(cmds.map((c) => ({ result: execRedis(c) }))), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (parsedUrl.pathname.startsWith("/get/")) {
+            const key = decodeURIComponent(parsedUrl.pathname.slice(5));
+            return new Response(JSON.stringify({ result: execRedis(["GET", key]) }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const cmd = JSON.parse(String(init?.body ?? "[]"));
+          return new Response(JSON.stringify({ result: execRedis(cmd) }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected network fetch during offline test: ${url}`);
+      };
+
+      const { toAgentSnapshot: realToAgentSnapshot, FAL_AGENT_MODEL_LABEL: modelLabel } =
+        loadTsModule("src/lib/providers/fal-provider.ts");
+      for (const p of trackedPaths) cache.delete(p);
+
+      const realisticPrompt = "Minimalist sapphire perfume bottle under studio rim light";
+      cache.set(falProviderFile, {
+        exports: {
+          FAL_AGENT_MODEL_LABEL: modelLabel,
+          toAgentSnapshot: realToAgentSnapshot,
+          createFalProvider: () => ({
+            mode: "fal",
+            async *streamTurn(params) {
+              yield realToAgentSnapshot(
+                {
+                  id: "resp_e2e_34",
+                  status: "completed",
+                  output_text: "Generated studio product hero image.",
+                  artifacts: [
+                    {
+                      id: "art_live_34",
+                      type: "fal.artifact",
+                      kind: "media",
+                      media_type: "image",
+                      revision: 1,
+                      files: [
+                        {
+                          role: "primary",
+                          url: "https://v3.fal.media/files/mock-test/sapphire-bottle.jpg",
+                          mime_type: "image/jpeg",
+                        },
+                      ],
+                    },
+                  ],
+                  pending_inputs: [],
+                  output: [
+                    {
+                      id: "op_live_gen",
+                      type: "fal.operation",
+                      kind: "generation",
+                      name: "fal-ai/nano-banana-2",
+                      status: "completed",
+                      artifact_ids: ["art_live_34"],
+                      error: null,
+                      progress: { completed: 1, total: 1, message: "Image complete" },
+                    },
+                  ],
+                  error: null,
+                  fal: {
+                    conversation_id: "conv_e2e_34",
+                    phase: "finished",
+                    sequence_number: 2,
+                    pending_input_ids: [],
+                    final_artifact_ids: ["art_live_34"],
+                  },
+                },
+                params.input,
+                params.conversation
+              );
+            },
+            async *answerInput() {},
+            async retrieveResponse() {
+              return null;
+            },
+          }),
+        },
+      });
+
+      const { POST: agentPost } = loadTsModule("src/app/api/agent/route.ts");
+      const { createLiveSessionToken, LIVE_SESSION_COOKIE_NAME } = loadTsModule("src/lib/live-auth.ts");
+      const validCookie = `${LIVE_SESSION_COOKIE_NAME}=${createLiveSessionToken().token}`;
+
+      const sseRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie: validCookie },
+          body: JSON.stringify({
+            input: realisticPrompt,
+            outputMode: "image",
+            aspectRatio: "16:9",
+            requestedMode: "fal",
+            idempotencyKey: "idem_e2e_34_1111",
+          }),
+        })
+      );
+      assert.equal(sseRes.status, 200);
+      const sseBody = await sseRes.text();
+      assert.match(sseBody, /event: done\n/);
+
+      let finalSnapshot;
+      for (const frame of sseBody.split(/\r?\n\r?\n/)) {
+        const lines = frame.split(/\r?\n/);
+        const ev = lines.find((l) => l.startsWith("event:"))?.slice(6).trim();
+        const dataLine = lines.find((l) => l.startsWith("data:"))?.slice(5).trimStart();
+        if (ev === "snapshot" && dataLine) {
+          finalSnapshot = JSON.parse(dataLine);
+        }
+      }
+      assert.ok(finalSnapshot);
+
+      let messages = [
+        { id: "u34", role: "user", text: realisticPrompt },
+        { id: "a34", role: "assistant", text: "", pending: true, prompt: realisticPrompt },
+      ];
+      messages = applySnapshotToMessages(messages, "a34", finalSnapshot).messages;
+      const assets = extractSessionAssets(messages);
+      assert.equal(assets.length, 1);
+      assert.equal(assets[0].isMock, false);
+      assert.equal(assets[0].provider, "fal");
+      assert.equal(assets[0].media.url, "https://v3.fal.media/files/mock-test/sapphire-bottle.jpg");
+
+      const { FeaturedStage } = loadTsModule("src/components/FeaturedStage.tsx");
+      const { AssetDock } = loadTsModule("src/components/AssetDock.tsx");
+      const { CreativeThread } = loadTsModule("src/components/CreativeThread.tsx");
+
+      const stageHtml = renderToStaticMarkup(
+        React.createElement(FeaturedStage, {
+          assets,
+          selectedAssetId: assets[0].id,
+          busy: false,
+          onSelectAsset: () => {},
+          onInspectAsset: () => {},
+          onReuseAsset: () => {},
+          onRegenerate: () => {},
+        })
+      );
+      assert.match(stageHtml, /LIVE AI · fal-agent-sdk/);
+      assert.match(stageHtml, /https:\/\/v3\.fal\.media\/files\/mock-test\/sapphire-bottle\.jpg/);
+      assert.doesNotMatch(stageHtml, /Simulated Demo|Image \(Demo\)|Local Demo Asset/);
+
+      const dockHtml = renderToStaticMarkup(
+        React.createElement(AssetDock, {
+          open: true,
+          assets,
+          selectedAssetId: assets[0].id,
+          onClose: () => {},
+          onSelectAsset: () => {},
+          onInspect: () => {},
+          onReuseAsset: () => {},
+          onNewCreation: () => {},
+        })
+      );
+      assert.match(dockHtml, /Session assets \(<!-- -->1<!-- -->\)|Session assets \(1\)/);
+      assert.match(dockHtml, /sapphire-bottle\.jpg/);
+      assert.match(dockHtml, /Image \(Live AI\)/);
+      assert.match(dockHtml, /Not reported by provider/);
+      assert.match(dockHtml, /fal-agent-sdk/);
+      assert.doesNotMatch(dockHtml, /Image \(Demo\)|Local Demo Asset/);
+
+      // Render exhausted recovery message + Retry button via CreativeThread
+      const errMessages = markStreamIncomplete(
+        [{ id: "a34_err", role: "assistant", text: "Partial...", status: "in_progress", pending: true, prompt: realisticPrompt }],
+        "a34_err",
+        FINAL_RECOVERY_FAILURE_MESSAGE
+      );
+      const threadHtml = renderToStaticMarkup(
+        React.createElement(CreativeThread, {
+          messages: errMessages,
+          busy: false,
+          notice: FINAL_RECOVERY_FAILURE_MESSAGE,
+          hasFeaturedStage: false,
+          onSelectAsset: () => {},
+          onInspectAsset: () => {},
+          onReuseAsset: () => {},
+          onSubmitClarification: () => {},
+          onRetryPrompt: () => {},
+        })
+      );
+      assert.match(threadHtml, /Unable to recover the generation\. Your prompt has been saved — you can retry\./);
+      assert.match(threadHtml, /class="error-retry-btn"/);
+      assert.match(threadHtml, />Retry</);
+    } finally {
+      for (const [p, entry] of savedCache.entries()) {
+        if (entry) cache.set(p, entry);
+        else cache.delete(p);
+      }
+      globalThis.fetch = prevFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  console.log(`PASSED ${results.length}/34 tests:`);
   for (const r of results) {
     console.log(`  [${r.status}] ${r.id}: ${r.name}`);
   }

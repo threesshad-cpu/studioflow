@@ -28,8 +28,8 @@ StudioFlow NEXUS 3D is a conversational, image-first AI creative production work
 
 ## Assignment Deliverables Status
 
-- **Required (Included):** Public GitHub repository, setup/run/environment documentation in `README.md`, explicit Version 1 & Version 2 scope, and one-page product write-up in [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
-- **Optional (Not Claimed):** Live deployed link (not deployed publicly because public Live Mode requires auth and distributed Redis rate limiting) and recorded demo video (evaluator walkthrough script provided in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)).
+- **Required (Included):** Public GitHub repository (`https://github.com/threesshad-cpu/studioflow`), setup/run/environment documentation in `README.md`, explicit Version 1 & Version 2 scope, and one-page product write-up in [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
+- **Optional (Included / Notes):** Public Demo Mode deployment at `https://gostudioai-studioflow.vercel.app` (public visitors run strictly in zero-credit Demo Mode while Live fal.ai Mode is gated behind password authentication and Upstash Redis rate limiting); evaluator walkthrough script provided in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md) in lieu of a recorded video.
 
 ---
 
@@ -100,7 +100,8 @@ npm run start
 ```
 
 ### API & Health Endpoints
-- `POST /api/agent` — Streams Mock Mode locally for public visitors (`requestedMode: "mock"` or when `STUDIOFLOW_PROVIDER=mock`); when `STUDIOFLOW_PROVIDER=fal`, requires a valid password-unlocked `HttpOnly` session (`401` if missing/expired/revoked; `503` if auth or production Upstash Redis is unconfigured) before calling the fal Agent SDK.
+- `POST /api/agent` — Streams Mock Mode locally for public visitors (`requestedMode: "mock"` or when `STUDIOFLOW_PROVIDER=mock`) with explicit SSE keepalive heartbeats (`15`s) and `50`s server stream timeout (`maxDuration = 60`); when `STUDIOFLOW_PROVIDER=fal`, requires a valid password-unlocked `HttpOnly` session (`401` if missing/expired/revoked; `503` if auth or production Upstash Redis is unconfigured) before calling the fal Agent SDK.
+- `GET /api/agent/status` — Read-only status recovery endpoint (`agent.responses.retrieve` on fal; never starts a new generation) validating `responseId`, enforcing the same Live Mode session/revocation and Upstash rate-limit checks (`400`/`401`/`403`/`404`/`429`/`503`).
 - `POST /api/auth/unlock` & `POST /api/auth/lock` — Password unlock (Upstash brute-force protected, constant-time SHA-256 comparison, 1-hour signed cookie) and logout with Redis `jti` revocation.
 - `GET /api/health` — Returns active `provider` (`"mock"` or `"fal"`), `isMock`, `FAL_KEY` presence boolean, and `liveAccess` unlock state (never triggers upstream generation).
 - `GET /api/health/agent` — Returns `demo_mode` in Mock Mode; in Live Mode (`STUDIOFLOW_PROVIDER=fal`), requires a valid unlocked Live Mode session (`401` if unauthenticated) before calling `client.agent.conversations.list({ limit: 1 })`.
