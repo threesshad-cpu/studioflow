@@ -19,6 +19,7 @@ import {
   deserializeSessions,
   extractSessionAssets,
   FINAL_RECOVERY_FAILURE_MESSAGE,
+  getProgressiveRecoveryDelayMs,
   markStreamIncomplete,
   MAX_STORED_SESSIONS,
   parseHealthPayload,
@@ -287,6 +288,7 @@ export function CreativeWorkspace() {
       signal,
       maxAttempts: RECOVERY_MAX_ATTEMPTS,
       pollIntervalMs: RECOVERY_POLL_INTERVAL_MS,
+      getPollDelayMs: getProgressiveRecoveryDelayMs,
       onSnapshot: (snapshot) => {
         if (typeof snapshot.conversation_id === "string" && snapshot.conversation_id) {
           setConversation(snapshot.conversation_id);
@@ -317,6 +319,12 @@ export function CreativeWorkspace() {
       setNotice(snapshot.error);
     } else if (snapshot.error) {
       setNotice("The agent reported an error.");
+    } else if (
+      snapshotStatus === "failed" ||
+      snapshotStatus === "incomplete" ||
+      snapshotStatus === "cancelled"
+    ) {
+      setNotice(`The agent run ended with status "${snapshotStatus}". Please try again.`);
     } else {
       setNotice("");
     }
@@ -340,7 +348,8 @@ export function CreativeWorkspace() {
     assistantId: string,
     fallbackPrompt?: string,
     requestedMode: "mock" | "fal" = "mock",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    initialResponseId = ""
   ) {
     if (!response.ok || !response.body) {
       const data = await response.json().catch(() => ({}));
@@ -359,7 +368,7 @@ export function CreativeWorkspace() {
     let buffer = "";
     let receivedTerminalEvent = false;
     let waitingForInput = false;
-    let lastResponseId = "";
+    let lastResponseId = initialResponseId;
     let recoverableTimeout = false;
     let timeoutErrorMessage = "";
 
@@ -417,22 +426,32 @@ export function CreativeWorkspace() {
               typeof data.error === "string" && data.error
                 ? data.error
                 : "The agent request failed.";
+            const effectiveResponseId =
+              lastResponseId || (typeof data.responseId === "string" ? data.responseId : "");
+            if (effectiveResponseId) {
+              lastResponseId = effectiveResponseId;
+            }
             const isRecoverable =
               data?.recoverable === true || data?.code === "stream_timeout";
-            if (isRecoverable && lastResponseId && !signal?.aborted) {
+            if (isRecoverable && effectiveResponseId && !signal?.aborted) {
               recoverableTimeout = true;
               timeoutErrorMessage = errMsg;
-              continue;
+              await reader.cancel().catch(() => undefined);
+              break;
             }
+            const displayErrMsg =
+              isRecoverable && !effectiveResponseId
+                ? "Generation stream timed out before a response ID was received. Your prompt has been saved — you can retry."
+                : errMsg;
             receivedTerminalEvent = true;
-            setNotice(errMsg);
+            setNotice(displayErrMsg);
             if (fallbackPrompt) {
               setPrompt((curr) => (curr.trim() ? curr : fallbackPrompt));
             }
             setMessages((current) =>
               current.map((message) =>
                 message.id === assistantId
-                  ? { ...message, pending: false, status: "failed", errorText: errMsg }
+                  ? { ...message, pending: false, status: "failed", errorText: displayErrMsg }
                   : message
               )
             );
@@ -608,7 +627,7 @@ export function CreativeWorkspace() {
           idempotencyKey,
         }),
       });
-      await consumeStream(response, assistantId, undefined, requestedMode, controller.signal);
+      await consumeStream(response, assistantId, undefined, requestedMode, controller.signal, responseId);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return;
@@ -622,6 +641,39 @@ export function CreativeWorkspace() {
             : item
         )
       );
+    } finally {
+      activeStreamAbortRef.current = null;
+      setBusy(false);
+    }
+  }
+
+  async function checkExistingResponse(assistantId: string, responseId: string) {
+    if (!responseId || busy) return;
+    const target = messages.find((item) => item.id === assistantId);
+    const requestedMode: "fal" | "mock" =
+      target?.provider === "mock" || target?.isMock ? "mock" : "fal";
+
+    setNotice("");
+    setBusy(true);
+    const controller = new AbortController();
+    activeStreamAbortRef.current = controller;
+
+    setMessages((current) =>
+      current.map((item) =>
+        item.id === assistantId
+          ? { ...item, pending: true, errorText: undefined, status: "in_progress" }
+          : item
+      )
+    );
+
+    try {
+      await recoverResponse({
+        responseId,
+        assistantId,
+        requestedMode,
+        fallbackPrompt: target?.prompt,
+        signal: controller.signal,
+      });
     } finally {
       activeStreamAbortRef.current = null;
       setBusy(false);
@@ -811,6 +863,7 @@ export function CreativeWorkspace() {
             }}
             onReuseAsset={handleReuseAsset}
             onRetryPrompt={(text) => void submitPrompt(text)}
+            onCheckStatus={(aId, rId) => void checkExistingResponse(aId, rId)}
           />
         ) : (
           <>
@@ -834,6 +887,7 @@ export function CreativeWorkspace() {
                   }}
                   onReuseAsset={handleReuseAsset}
                   onRetryPrompt={(text) => void submitPrompt(text)}
+                  onCheckStatus={(aId, rId) => void checkExistingResponse(aId, rId)}
                 />
               </div>
 

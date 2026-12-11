@@ -99,6 +99,7 @@ const {
   RECOVERY_MAX_ATTEMPTS,
   RECOVERY_POLL_INTERVAL_MS,
   FINAL_RECOVERY_FAILURE_MESSAGE,
+  getProgressiveRecoveryDelayMs,
   pollRecoveredResponse,
 } = loadTsModule("src/lib/studio-state.ts");
 
@@ -2891,7 +2892,470 @@ async function runTests() {
     }
   });
 
-  console.log(`PASSED ${results.length}/34 tests:`);
+  await test("35", "Multi-model fallback stream timeout recovers existing responseId image across transient 5xx and progressive delays", async () => {
+    const nodePath = require("node:path");
+    const React = require("react");
+    const { renderToStaticMarkup } = require("react-dom/server");
+    const upstashUrl = "https://mock-upstash-multi-timeout.example.test";
+
+    const falProviderFile = nodePath.resolve(process.cwd(), "src/lib/providers/fal-provider.ts");
+    const agentProviderFile = nodePath.resolve(process.cwd(), "src/lib/agent-provider.ts");
+    const guardFile = nodePath.resolve(process.cwd(), "src/lib/agent-request-guard.ts");
+    const rateLimitFile = nodePath.resolve(process.cwd(), "src/lib/rate-limit.ts");
+    const liveAuthFile = nodePath.resolve(process.cwd(), "src/lib/live-auth.ts");
+    const agentRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/route.ts");
+    const statusRouteFile = nodePath.resolve(process.cwd(), "src/app/api/agent/status/route.ts");
+    const authRouteFile = nodePath.resolve(process.cwd(), "src/app/api/auth/unlock/route.ts");
+
+    const trackedPaths = [
+      falProviderFile,
+      agentProviderFile,
+      guardFile,
+      rateLimitFile,
+      liveAuthFile,
+      agentRouteFile,
+      statusRouteFile,
+      authRouteFile,
+    ];
+    const savedCache = new Map(trackedPaths.map((p) => [p, cache.get(p)]));
+
+    const prevFetch = globalThis.fetch;
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      STUDIOFLOW_PROVIDER: process.env.STUDIOFLOW_PROVIDER,
+      STUDIOFLOW_USE_MOCK: process.env.STUDIOFLOW_USE_MOCK,
+      STUDIOFLOW_DISABLE_LIVE_FAL: process.env.STUDIOFLOW_DISABLE_LIVE_FAL,
+      FAL_KEY: process.env.FAL_KEY,
+      STUDIOFLOW_ACCESS_PASSWORD: process.env.STUDIOFLOW_ACCESS_PASSWORD,
+      STUDIOFLOW_SESSION_SECRET: process.env.STUDIOFLOW_SESSION_SECRET,
+      UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+      UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+      STUDIOFLOW_REQUEST_TIMEOUT_MS: process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS,
+    };
+
+    try {
+      const store = new Map();
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        assert.ok(!u.includes("fal.ai") && !u.includes("fal.run"), `Blocked external fal call: ${u}`);
+        if (u.startsWith(upstashUrl)) {
+          const args = JSON.parse(String(init?.body || "[]"));
+          const cmd = String(args[0]).toUpperCase();
+          if (cmd === "GET") return Response.json({ result: store.get(args[1]) ?? null });
+          if (cmd === "SET") {
+            const key = args[1];
+            const val = String(args[2]);
+            const hasNx = args.includes("NX");
+            if (hasNx && store.has(key)) return Response.json({ result: null });
+            store.set(key, val);
+            return Response.json({ result: "OK" });
+          }
+          if (cmd === "TTL") return Response.json({ result: -2 });
+          if (cmd === "INCR") {
+            const next = Number(store.get(args[1]) ?? 0) + 1;
+            store.set(args[1], String(next));
+            return Response.json({ result: next });
+          }
+          if (cmd === "DECR") {
+            const next = Number(store.get(args[1]) ?? 0) - 1;
+            store.set(args[1], String(next));
+            return Response.json({ result: next });
+          }
+          if (cmd === "EXPIRE") return Response.json({ result: 1 });
+          if (cmd === "DEL") {
+            store.delete(args[1]);
+            return Response.json({ result: 1 });
+          }
+          return Response.json({ result: 1 });
+        }
+        throw new Error(`Unexpected outbound fetch in Test 35: ${u}`);
+      };
+
+      process.env.NODE_ENV = "production";
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      delete process.env.STUDIOFLOW_USE_MOCK;
+      process.env.STUDIOFLOW_DISABLE_LIVE_FAL = "1";
+      process.env.FAL_KEY = "dummy_fal_key_multi_35";
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "test-live-password-35";
+      process.env.STUDIOFLOW_SESSION_SECRET = "test-live-session-secret-35-abcdefghijklmnopqrstuvwxyz";
+      process.env.UPSTASH_REDIS_REST_URL = upstashUrl;
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock-upstash-token-35";
+      process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS = "80";
+
+      for (const p of trackedPaths) cache.delete(p);
+
+      let streamCallCount = 0;
+      let retrieveCallCount = 0;
+      let observedStreamTimeoutArg = "unset";
+      const multiPrompt = "A sunlit crystalline observatory above sapphire clouds";
+
+      const completedImageArtifact = {
+        id: "art_gpt_image_35",
+        type: "fal.artifact",
+        kind: "media",
+        media_type: "image",
+        revision: 1,
+        produced_by: "op_gpt2",
+        files: [
+          {
+            role: "output",
+            url: "https://v3.fal.media/files/mock-test/observatory-gpt-image-2.jpg",
+            mime_type: "image/jpeg",
+          },
+        ],
+        is_mock: false,
+        provider: "fal",
+        prompt: multiPrompt,
+      };
+
+      const { createFalProvider } = loadTsModule("src/lib/providers/fal-provider.ts");
+      const falProviderMock = createFalProvider(async () => ({
+        async *stream(_req, opts) {
+          streamCallCount += 1;
+          observedStreamTimeoutArg = opts?.timeoutMs;
+          yield {
+            id: "resp_multi_35",
+            status: "in_progress",
+            output_text: "Trying fallback models...",
+            output: [
+              { id: "op_nb3", type: "fal.operation", kind: "generation", name: "google/nano-banana-3", status: "failed", artifact_ids: [], error: { code: "refused", message: "refused" } },
+              { id: "op_nb21", type: "fal.operation", kind: "generation", name: "google/nano-banana-2.1", status: "failed", artifact_ids: [], error: { code: "refused", message: "refused" } },
+              { id: "op_gpt2", type: "fal.operation", kind: "generation", name: "openai/gpt-image-2", status: "in_progress", artifact_ids: [], error: null },
+            ],
+            artifacts: [],
+            pending_inputs: [],
+            error: null,
+            fal: { conversation_id: "conv_multi_35", phase: "running", sequence_number: 3, pending_input_ids: [], final_artifact_ids: [] },
+          };
+          await new Promise((resolve) => {
+            opts?.signal?.addEventListener("abort", resolve, { once: true });
+          });
+          throw new DOMException("Aborted on timeout", "AbortError");
+        },
+        responses: {
+          async *answer() {},
+          async *stream() {},
+          async retrieve(responseId) {
+            retrieveCallCount += 1;
+            assert.equal(responseId, "resp_multi_35");
+            if (retrieveCallCount === 1) {
+              throw new Error("Transient upstream gateway timeout");
+            }
+            if (retrieveCallCount === 2) {
+              return {
+                id: "resp_multi_35",
+                status: "in_progress",
+                output_text: "Still rendering on openai/gpt-image-2...",
+                output: [
+                  { id: "op_nb3", type: "fal.operation", kind: "generation", name: "google/nano-banana-3", status: "failed", artifact_ids: [], error: null },
+                  { id: "op_nb21", type: "fal.operation", kind: "generation", name: "google/nano-banana-2.1", status: "failed", artifact_ids: [], error: null },
+                  { id: "op_gpt2", type: "fal.operation", kind: "generation", name: "openai/gpt-image-2", status: "in_progress", artifact_ids: [], error: null },
+                ],
+                artifacts: [],
+                pending_inputs: [],
+                error: null,
+                fal: { conversation_id: "conv_multi_35", phase: "running", sequence_number: 4, pending_input_ids: [], final_artifact_ids: [] },
+              };
+            }
+            return {
+              id: "resp_multi_35",
+              status: "completed",
+              output_text: "Generated with openai/gpt-image-2.",
+              output: [
+                { id: "op_nb3", type: "fal.operation", kind: "generation", name: "google/nano-banana-3", status: "failed", artifact_ids: [], error: null },
+                { id: "op_nb21", type: "fal.operation", kind: "generation", name: "google/nano-banana-2.1", status: "failed", artifact_ids: [], error: null },
+                { id: "op_gpt2", type: "fal.operation", kind: "generation", name: "openai/gpt-image-2", status: "completed", artifact_ids: ["art_gpt_image_35"], error: null },
+                completedImageArtifact,
+              ],
+              artifacts: [completedImageArtifact],
+              pending_inputs: [],
+              error: null,
+              fal: { conversation_id: "conv_multi_35", phase: "finished", sequence_number: 5, pending_input_ids: [], final_artifact_ids: ["art_gpt_image_35"] },
+            };
+          },
+        },
+      }));
+
+      cache.set(agentProviderFile, {
+        id: agentProviderFile,
+        filename: agentProviderFile,
+        loaded: true,
+        exports: {
+          ProviderConfigError: class ProviderConfigError extends Error {},
+          getProviderSelection: () => ({ mode: "fal", isProduction: true, mockAllowed: true }),
+          getAgentProvider: async () => falProviderMock,
+        },
+      });
+
+      const { POST: loginPost } = loadTsModule("src/app/api/auth/unlock/route.ts");
+      const { POST: agentPost } = loadTsModule("src/app/api/agent/route.ts");
+      const { GET: statusGet } = loadTsModule("src/app/api/agent/status/route.ts");
+
+      const loginRes = await loginPost(
+        new Request("https://example.vercel.app/api/auth/unlock", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.35" },
+          body: JSON.stringify({ password: "test-live-password-35" }),
+        })
+      );
+      assert.equal(loginRes.status, 200);
+      const sessionCookie = loginRes.headers.get("set-cookie").split(";")[0];
+
+      const res = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            "x-forwarded-for": "198.51.100.35",
+          },
+          body: JSON.stringify({
+            input: multiPrompt,
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_multi_timeout_35_001",
+          }),
+        })
+      );
+      assert.equal(res.status, 200);
+      const sseText = await res.text();
+      assert.equal(observedStreamTimeoutArg, undefined, "Route must own deadline via signal without competing timeoutMs");
+      const failureMatch = sseText.match(/event: failure\ndata: (.+)\n/);
+      assert.ok(failureMatch, "Expected timeout failure SSE frame");
+      const failureData = JSON.parse(failureMatch[1]);
+      assert.equal(failureData.code, "stream_timeout");
+      assert.equal(failureData.recoverable, true);
+      assert.equal(failureData.responseId, "resp_multi_35");
+
+      // Also assert upstream SDK TimeoutError maps to recoverable stream_timeout
+      const { createFalProvider: createFalTimeoutProvider } = loadTsModule("src/lib/providers/fal-provider.ts");
+      const timeoutErrProvider = createFalTimeoutProvider(async () => ({
+        async *stream() {
+          throw new DOMException("Agent observation timed out", "TimeoutError");
+        },
+        responses: { async *answer() {}, async *stream() {}, async retrieve() { return null; } },
+      }));
+      cache.get(agentProviderFile).exports.getAgentProvider = async () => timeoutErrProvider;
+      const sdkTimeoutRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: sessionCookie,
+            "x-forwarded-for": "198.51.100.35",
+          },
+          body: JSON.stringify({
+            input: multiPrompt,
+            outputMode: "image",
+            requestedMode: "fal",
+            idempotencyKey: "idem_sdk_timeout_35_002",
+          }),
+        })
+      );
+      const sdkTimeoutText = await sdkTimeoutRes.text();
+      const sdkTimeoutMatch = sdkTimeoutText.match(/event: failure\ndata: (.+)\n/);
+      assert.ok(sdkTimeoutMatch);
+      assert.equal(JSON.parse(sdkTimeoutMatch[1]).code, "stream_timeout");
+      assert.equal(JSON.parse(sdkTimeoutMatch[1]).recoverable, true);
+
+      // Restore provider mock for status polling recovery (must NEVER trigger streamTurn again)
+      cache.get(agentProviderFile).exports.getAgentProvider = async () => falProviderMock;
+      const waitDelays = [];
+      let messagesState = [
+        { id: "u35", role: "user", text: multiPrompt },
+        {
+          id: "a35",
+          role: "assistant",
+          text: "Trying fallback models...",
+          responseId: "resp_multi_35",
+          status: "in_progress",
+          pending: true,
+          isMock: false,
+          provider: "fal",
+          model: "fal-agent-sdk",
+          prompt: multiPrompt,
+        },
+      ];
+
+      const outcome = await pollRecoveredResponse({
+        responseId: failureData.responseId,
+        requestedMode: "fal",
+        getPollDelayMs: getProgressiveRecoveryDelayMs,
+        fetchFn: async (url, init) => {
+          assert.equal(init?.method, "GET");
+          return statusGet(
+            new Request(`https://example.vercel.app${String(url)}`, {
+              method: "GET",
+              headers: { cookie: sessionCookie, "x-forwarded-for": "198.51.100.35" },
+            })
+          );
+        },
+        waitFn: async (ms) => {
+          waitDelays.push(ms);
+          return true;
+        },
+        onSnapshot: (snap) => {
+          messagesState = applySnapshotToMessages(messagesState, "a35", snap).messages;
+        },
+      });
+
+      assert.equal(streamCallCount, 1, "Recovery must never invoke a second streamTurn");
+      assert.equal(retrieveCallCount, 3, "Expected transient 5xx retry -> in_progress -> completed");
+      assert.deepEqual(waitDelays, [4000, 4000]);
+      assert.equal(outcome.status, "terminal");
+      assert.equal(outcome.snapshotStatus, "completed");
+
+      const finalMsg = messagesState[1];
+      assert.equal(finalMsg.pending, false);
+      assert.equal(finalMsg.status, "completed");
+      assert.equal(finalMsg.errorText, undefined);
+      const assets = extractSessionAssets(messagesState);
+      assert.equal(assets.length, 1);
+      assert.equal(assets[0].isMock, false);
+      assert.equal(assets[0].media.url, "https://v3.fal.media/files/mock-test/observatory-gpt-image-2.jpg");
+
+      // Confirm FeaturedStage, AssetDock, and History serialization retain the recovered artifact
+      const { FeaturedStage } = loadTsModule("src/components/FeaturedStage.tsx");
+      const { AssetDock } = loadTsModule("src/components/AssetDock.tsx");
+      const stageHtml = renderToStaticMarkup(
+        React.createElement(FeaturedStage, {
+          assets,
+          selectedAssetId: assets[0].id,
+          busy: false,
+          onSelectAsset: () => {},
+          onInspectAsset: () => {},
+          onReuseAsset: () => {},
+        })
+      );
+      assert.match(stageHtml, /observatory-gpt-image-2\.jpg/);
+      assert.match(stageHtml, /LIVE AI · fal-agent-sdk/);
+
+      const dockHtml = renderToStaticMarkup(
+        React.createElement(AssetDock, {
+          open: true,
+          assets,
+          selectedAssetId: assets[0].id,
+          onClose: () => {},
+          onSelectAsset: () => {},
+          onInspect: () => {},
+          onReuseAsset: () => {},
+          onNewCreation: () => {},
+        })
+      );
+      assert.match(dockHtml, /Image \(Live AI\)/);
+      assert.doesNotMatch(dockHtml, /Image \(Demo\)|Local Demo Asset/);
+
+      const serialized = serializeSessions([
+        {
+          id: "sess_35",
+          title: multiPrompt,
+          conversationId: "conv_multi_35",
+          updatedAt: Date.now(),
+          messages: messagesState,
+          isMock: false,
+        },
+      ]);
+      const restored = deserializeSessions(serialized);
+      assert.equal(extractSessionAssets(restored[0].messages).length, 1);
+      assert.equal(getProgressiveRecoveryDelayMs(1), 4000);
+      assert.equal(getProgressiveRecoveryDelayMs(5), 8000);
+      assert.equal(getProgressiveRecoveryDelayMs(9), 12000);
+    } finally {
+      for (const [p, entry] of savedCache.entries()) {
+        if (entry) cache.set(p, entry);
+        else cache.delete(p);
+      }
+      globalThis.fetch = prevFetch;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  await test("36", "CreativeThread renders explicit Check status action alongside Retry for saved incomplete responses without misleading state", async () => {
+    const nodeFs = require("node:fs");
+    const nodePath = require("node:path");
+    const React = require("react");
+    const { renderToStaticMarkup } = require("react-dom/server");
+
+    const { CreativeThread } = loadTsModule("src/components/CreativeThread.tsx");
+    const incompleteHtml = renderToStaticMarkup(
+      React.createElement(CreativeThread, {
+        messages: [
+          {
+            id: "a36",
+            role: "assistant",
+            text: "Working on openai/gpt-image-2...",
+            responseId: "resp_saved_36",
+            status: "incomplete",
+            pending: false,
+            isMock: false,
+            provider: "fal",
+            prompt: "Observatory image",
+            errorText: FINAL_RECOVERY_FAILURE_MESSAGE,
+          },
+        ],
+        busy: false,
+        notice: FINAL_RECOVERY_FAILURE_MESSAGE,
+        selectedAssetId: null,
+        hasFeaturedStage: false,
+        scrollRef: { current: null },
+        onSelectInspiration: () => {},
+        onSubmitClarification: () => {},
+        onSelectAsset: () => {},
+        onInspectAsset: () => {},
+        onReuseAsset: () => {},
+        onRetryPrompt: () => {},
+        onCheckStatus: () => {},
+      })
+    );
+    assert.match(incompleteHtml, />Check status</);
+    assert.match(incompleteHtml, />Retry</);
+
+    // Reloaded localStorage session without errorText but unfinished responseId still exposes Check status
+    const reloadedHtml = renderToStaticMarkup(
+      React.createElement(CreativeThread, {
+        messages: [
+          {
+            id: "a36_reloaded",
+            role: "assistant",
+            text: "Working...",
+            responseId: "resp_saved_36",
+            status: "in_progress",
+            pending: false,
+            isMock: false,
+            provider: "fal",
+            prompt: "Observatory image",
+          },
+        ],
+        busy: false,
+        notice: "",
+        selectedAssetId: null,
+        hasFeaturedStage: false,
+        scrollRef: { current: null },
+        onSelectInspiration: () => {},
+        onSubmitClarification: () => {},
+        onSelectAsset: () => {},
+        onInspectAsset: () => {},
+        onReuseAsset: () => {},
+        onRetryPrompt: () => {},
+        onCheckStatus: () => {},
+      })
+    );
+    assert.match(reloadedHtml, /Generation still unfinished/);
+    assert.match(reloadedHtml, />Check status</);
+
+    const workspaceSource = nodeFs.readFileSync(
+      nodePath.resolve(process.cwd(), "src/components/CreativeWorkspace.tsx"),
+      "utf8"
+    );
+    assert.match(workspaceSource, /await reader\.cancel\(\)\.catch/);
+    assert.match(workspaceSource, /before a response ID was received/);
+    assert.match(workspaceSource, /async function checkExistingResponse/);
+  });
+
+  console.log(`PASSED ${results.length}/36 tests:`);
   for (const r of results) {
     console.log(`  [${r.status}] ${r.id}: ${r.name}`);
   }

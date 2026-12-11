@@ -16,9 +16,17 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const MAX_REQUEST_BYTES = 32 * 1024;
-const DEFAULT_REQUEST_TIMEOUT_MS = 50_000;
+// 45s leaves 15s headroom under maxDuration=60 for cold starts, Redis cleanup, and failure frame flush.
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
 const MAX_REQUEST_TIMEOUT_MS = 55_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+
+function isTimeoutException(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError") return true;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause instanceof Error && cause.name === "TimeoutError";
+}
 
 function getRequestTimeoutMs(): number {
   const raw = Number(process.env.STUDIOFLOW_REQUEST_TIMEOUT_MS);
@@ -247,6 +255,7 @@ export async function POST(request: NextRequest) {
 
   const encoder = new TextEncoder();
   let lastModel: string | undefined;
+  let lastResponseId: string | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -281,6 +290,8 @@ export async function POST(request: NextRequest) {
       heartbeatHandle.unref?.();
 
       try {
+        // Route owns the deadline via requestController.signal so SDK observation
+        // does not race with an independent identical timeoutMs timer.
         const iterator =
           "input" in payload
             ? provider.streamTurn({
@@ -289,7 +300,6 @@ export async function POST(request: NextRequest) {
                 aspectRatio: payload.aspectRatio,
                 outputMode: payload.outputMode,
                 idempotencyKey: payload.idempotencyKey,
-                timeoutMs,
                 signal: requestController.signal,
               })
             : provider.answerInput({
@@ -298,22 +308,24 @@ export async function POST(request: NextRequest) {
                 answer: payload.answer,
                 conversation: payload.conversation,
                 idempotencyKey: payload.idempotencyKey,
-                timeoutMs,
                 signal: requestController.signal,
               });
 
         for await (const snapshot of iterator) {
           if (requestController.signal.aborted || clientDisconnected || streamClosed) break;
+          if (snapshot.id) lastResponseId = snapshot.id;
           if (snapshot.model) lastModel = snapshot.model;
           // Each update is a complete response snapshot, not a text delta.
           send("snapshot", snapshot);
         }
 
         if (timedOut) {
+          await releaseLimit().catch(() => {});
           send("failure", {
             error: "Generation stream timed out before completion. Checking for result…",
             code: "stream_timeout",
             recoverable: true,
+            ...(lastResponseId ? { responseId: lastResponseId } : {}),
             requestId,
           });
           terminated = true;
@@ -361,11 +373,13 @@ export async function POST(request: NextRequest) {
           });
         }
       } catch (error) {
-        if (timedOut) {
+        if (timedOut || (!clientDisconnected && isTimeoutException(error))) {
+          await releaseLimit().catch(() => {});
           send("failure", {
             error: "Generation stream timed out before completion. Checking for result…",
             code: "stream_timeout",
             recoverable: true,
+            ...(lastResponseId ? { responseId: lastResponseId } : {}),
             requestId,
           });
           terminated = true;

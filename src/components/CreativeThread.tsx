@@ -90,6 +90,7 @@ type CreativeThreadProps = {
   onInspectAsset: (asset: AssetEntry) => void;
   onReuseAsset: (asset: AssetEntry) => void;
   onRetryPrompt?: (promptText: string) => void;
+  onCheckStatus?: (assistantId: string, responseId: string) => void;
 };
 
 export function CreativeThread({
@@ -106,6 +107,7 @@ export function CreativeThread({
   onInspectAsset,
   onReuseAsset,
   onRetryPrompt,
+  onCheckStatus,
 }: CreativeThreadProps) {
   const hasMessages = messages.length > 0;
 
@@ -234,18 +236,68 @@ export function CreativeThread({
                         <strong>Request error</strong>
                         <span>{message.errorText}</span>
                       </div>
-                      {message.prompt && onRetryPrompt && !busy && (
-                        <button
-                          type="button"
-                          className="error-retry-btn"
-                          onClick={() => onRetryPrompt(message.prompt!)}
+                      {!busy && (
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "8px",
+                            flexShrink: 0,
+                          }}
                         >
-                          Retry
-                        </button>
+                          {message.responseId &&
+                            message.status !== "completed" &&
+                            onCheckStatus && (
+                              <button
+                                type="button"
+                                className="media-inspect-btn"
+                                onClick={() => onCheckStatus(message.id, message.responseId!)}
+                              >
+                                Check status
+                              </button>
+                            )}
+                          {message.prompt && onRetryPrompt && (
+                            <button
+                              type="button"
+                              className="error-retry-btn"
+                              onClick={() => onRetryPrompt(message.prompt!)}
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </span>
                       )}
                     </div>
                   </div>
                 )}
+
+                {!message.errorText &&
+                  !message.pending &&
+                  message.responseId &&
+                  message.status !== "completed" &&
+                  message.status !== "failed" &&
+                  message.status !== "cancelled" &&
+                  (!message.artifacts || message.artifacts.length === 0) &&
+                  onCheckStatus &&
+                  !busy && (
+                    <div className="error-card" role="status">
+                      <div className="error-card-top">
+                        <div>
+                          <strong>Generation still unfinished</strong>
+                          <span>
+                            Check the saved response status without starting a new generation.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="media-inspect-btn"
+                          onClick={() => onCheckStatus(message.id, message.responseId!)}
+                        >
+                          Check status
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                 {message.artifacts && message.artifacts.length > 0 && (
                   hasFeaturedStage ? (

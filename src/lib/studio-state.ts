@@ -449,6 +449,12 @@ export const RECOVERY_POLL_INTERVAL_MS = 4000;
 export const FINAL_RECOVERY_FAILURE_MESSAGE =
   "Unable to recover the generation. Your prompt has been saved — you can retry.";
 
+export function getProgressiveRecoveryDelayMs(attemptIndex: number): number {
+  if (attemptIndex <= 4) return RECOVERY_POLL_INTERVAL_MS;
+  if (attemptIndex <= 8) return 8000;
+  return 12000;
+}
+
 export type RecoveryPollOutcome =
   | { status: "aborted" }
   | { status: "terminal"; snapshot: Record<string, unknown>; snapshotStatus: string }
@@ -479,6 +485,7 @@ export async function pollRecoveredResponse(options: {
   signal?: AbortSignal;
   maxAttempts?: number;
   pollIntervalMs?: number;
+  getPollDelayMs?: (attemptIndex: number) => number;
   fetchFn?: typeof fetch;
   waitFn?: (ms: number, signal?: AbortSignal) => Promise<boolean>;
   onSnapshot?: (snapshot: Record<string, unknown>) => void;
@@ -489,6 +496,7 @@ export async function pollRecoveredResponse(options: {
     signal,
     maxAttempts = RECOVERY_MAX_ATTEMPTS,
     pollIntervalMs = RECOVERY_POLL_INTERVAL_MS,
+    getPollDelayMs,
     fetchFn = fetch,
     waitFn = defaultWaitWithSignal,
     onSnapshot,
@@ -499,7 +507,8 @@ export async function pollRecoveredResponse(options: {
       return { status: "aborted" };
     }
     if (attempt > 0) {
-      const waited = await waitFn(pollIntervalMs, signal);
+      const delayMs = getPollDelayMs ? getPollDelayMs(attempt) : pollIntervalMs;
+      const waited = await waitFn(delayMs, signal);
       if (!waited || signal?.aborted) {
         return { status: "aborted" };
       }
@@ -548,6 +557,10 @@ export async function pollRecoveredResponse(options: {
           (typeof payload.error === "string" && payload.error.trim() ? payload.error : null) ||
           "Rate limit reached while checking status. Your prompt has been saved — please wait a moment and retry.",
       };
+    }
+
+    if (statusRes.status >= 500 && attempt + 1 < maxAttempts) {
+      continue;
     }
 
     if (!statusRes.ok || !payload.snapshot) {
