@@ -37,7 +37,7 @@ This document tracks the implemented hardening controls, external prerequisites,
 
 ## 3. Known Risks & Honest Limitations
 
-- **Live SDK service run not yet verified:** `falAgent.stream()` and `answerInput()` are verified via TypeScript, production build, and mocked SDK adapter tests; live end-to-end execution against fal's Agent service must be manually tested with `STUDIOFLOW_PROVIDER=fal` before launch.
+- **Assignment prototype status & verification scope:** One owner-performed manual live image-generation test (`STUDIOFLOW_PROVIDER=fal`, `fal-agent-sdk`, `fal-ai/nano-banana-2` `COMPLETED`) has been completed successfully. Automated regression tests (`npm test`) and GitHub Actions CI run strictly in Mock Mode with mocked SDK responses only. Video generation (`Video (V2)`) is unimplemented/untested and deferred to Version 2. StudioFlow NEXUS 3D is an assignment prototype, not a fully production-ready public service: public deployment requires integrating user authentication and configuring distributed Upstash Redis rate limiting.
 - **Dependency advisory (`postcss` via `next@15.5.6`):** `npm audit` reports a `postcss <=8.5.22` advisory nested in `next`, which requires a major upgrade to `next@16.5.1` to resolve. Deferred to avoid breaking changes in V1.
 - **Local-only persistence:** Browser `localStorage` is per-device/per-origin and is not cloud-synced or backed by user accounts.
 
@@ -45,12 +45,12 @@ This document tracks the implemented hardening controls, external prerequisites,
 
 ## 4. Launch Checklist
 
-- [ ] `npm run typecheck`, `npm test`, and `npm run build` pass on Node 22 LTS.
-- [ ] `FAL_KEY` configured in hosting secret manager with fal.ai billing cap active.
-- [ ] `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` configured and verified.
-- [ ] Authentication provider integrated (or `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` intentionally set for private beta).
-- [ ] One manual live prompt + clarification flow verified on `/studio` with `STUDIOFLOW_PROVIDER=fal`.
-- [ ] `GET /api/health` returns `provider: "fal"`, `isMock: false`, and `readiness.distributedRateLimiterConfigured: true`.
+- [x] `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` pass in Mock Mode on Node 22 LTS (verified locally and in GitHub Actions CI).
+- [x] One owner-performed manual live image-generation test completed on `/studio` with `STUDIOFLOW_PROVIDER=fal` (`fal-agent-sdk` / `fal-ai/nano-banana-2`).
+- [ ] `FAL_KEY` configured in hosting secret manager with fal.ai billing cap active (for live public deployment).
+- [ ] `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` configured and verified (required for production Live Mode).
+- [ ] Authentication provider integrated (required before public launch; `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA=true` only for controlled private beta).
+- [ ] `GET /api/health` in deployed production returns `provider: "fal"`, `isMock: false`, and `readiness.distributedRateLimiterConfigured: true`.
 
 ---
 

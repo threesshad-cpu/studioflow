@@ -3,8 +3,9 @@
 StudioFlow NEXUS 3D is a conversational, image-first AI creative production workspace built with Next.js 15, React 19, TypeScript, Three.js / React Three Fiber, and the `@fal-ai/client` fal Agent SDK (`1.11.0-alpha.4`). Users enter through a five-stage 3D spatial landing experience (`/`) and collaborate in `/studio` with a conversational creative agent over Server-Sent Events (SSE), inspect outputs on a Featured Stage with variation switching, and manage outputs in the contextual Asset Dock. See the one-page product write-up at [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
 
 > **Important Credit & Verification Notice**
+> - **Assignment Prototype Status:** StudioFlow NEXUS 3D is an assignment prototype, not a fully production-ready public service. Public production deployment in Live Mode still requires integrating user authentication (`AUTHENTICATION_INTEGRATED`) and configuring distributed Upstash Redis rate limiting (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`); otherwise `POST /api/agent` fails closed (`503`) in production.
 > - **Mock/Demo Mode is the default** (`STUDIOFLOW_PROVIDER=mock` or unset) and runs completely locally with **zero external `fal.ai` requests** and **no API key required**.
-> - **Automated checks run in Mock Mode only:** All TypeScript, ESLint, and automated unit tests use mocked SDK responses and a `globalThis.fetch` guard that blocks any `fal.ai` / `fal.run` calls. The project owner has completed a manual live `fal.ai` image generation test separately.
+> - **Verification Split:** One owner-performed manual live `fal.ai` image-generation test (`STUDIOFLOW_PROVIDER=fal`, `fal-agent-sdk`, `fal-ai/nano-banana-2` `COMPLETED`) was completed successfully. Automated checks and GitHub Actions CI run strictly in **Mock Mode / mocked SDK responses only** with zero live API calls or credits spent. Video generation was not tested and remains deferred to Version 2.
 
 ---
 
@@ -17,13 +18,18 @@ StudioFlow NEXUS 3D is a conversational, image-first AI creative production work
 - **Zero-credit Mock/Demo Mode (default):** Deterministic local simulation using bundled sample assets in `public/samples/` with zero external API calls and explicit `Demo Mode — Simulated Generation` badges.
 - **Persistence, Asset Dock & graceful errors:** Versioned `localStorage` (`v1`) session history across reloads, `All` / `Images` / `Mock` filtering, `Asset Details`, asset download handling, Zod input validation, rate limiting, and explicit error/retry states without silent fallback.
 
-## Version 2: What Comes Next (Deferred)
+## Version 2: What Comes Next (Deferred, Priority Order)
 
-1. **Video Studio (`Video · Soon`):** Clearly marked coming soon in the composer and sidebar; `POST /api/agent` rejects video requests with HTTP `400` in V1.
-2. **Reference image, video & URL uploads (`Attach · Soon`):** Marked coming soon so creators are not misled by nonfunctional upload controls.
-3. **Server-side persistence & user authentication:** Multi-user database sync and login to replace browser-local `localStorage` session storage.
-4. **Model selection & custom saved skills:** Power-user model overrides and reusable studio presets.
-5. **Multi-step plan editing:** Granular editing of intermediate agent steps prior to execution.
+1. **Video Studio (`Video · Soon`):** Lets creators animate generated hero stills into short motion clips inside the same workspace; clearly marked coming soon in V1 (`POST /api/agent` rejects video requests with HTTP `400`).
+2. **Reference image, video & URL uploads (`Attach · Soon`):** Lets users ground edits and style transfers in their own brand assets; marked coming soon in V1 so creators are not misled by nonfunctional upload controls.
+3. **Server-side persistence & user authentication:** Syncs conversation history across devices and secures public live usage with user accounts, replacing browser-local `localStorage` session storage.
+4. **Model selection & custom saved skills:** Gives repeat creators one-click reusable style presets and explicit model overrides once the core conversational loop is validated.
+5. **Multi-step plan editing:** Lets users adjust intermediate agent steps before generation runs to avoid wasted iterations and credits.
+
+## Assignment Deliverables Status
+
+- **Required (Included):** Public GitHub repository, setup/run/environment documentation in `README.md`, explicit Version 1 & Version 2 scope, and one-page product write-up in [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
+- **Optional (Not Claimed):** Live deployed link (not deployed publicly because public Live Mode requires auth and distributed Redis rate limiting) and recorded demo video (evaluator walkthrough script provided in [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)).
 
 ---
 
@@ -60,6 +66,8 @@ StudioFlow NEXUS 3D is a conversational, image-first AI creative production work
   FAL_KEY=
   ```
   > Never commit `.env.local` or paste real keys into client code, logs, or screenshots.
+  >
+  > **Production-only fail-closed variables** (only needed if deploying Live Mode in `NODE_ENV=production`; see [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md)): `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and (for controlled private beta without user auth) `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA`.
 
 ---
 
@@ -93,25 +101,24 @@ npm run start
 
 ---
 
-## Owner-Only Manual Live Test Procedure
+## Owner-Only Manual Live Test Procedure (Completed Once for Image Generation)
 
-Live `fal.ai` generation is intentionally **unverified against live billing** until the project owner personally executes this single manual test:
+One owner-performed manual live image-generation test against `fal.ai` (`fal-agent-sdk` / `fal-ai/nano-banana-2`) was completed successfully. Automated tests and CI continue to use Mock Mode and mocked SDK responses only, and video generation remains deferred to Version 2. The repeatable single-run steps used by the owner are:
 
-1. Open the final StudioFlow project locally.
+1. Open the StudioFlow project locally.
 2. Add your `fal.ai` API key personally to `.env.local`: `FAL_KEY=your_key_here`.
 3. Set `STUDIOFLOW_PROVIDER=fal` in `.env.local`.
 4. Restart the application (`npm run dev`).
 5. Open StudioFlow Studio (`/studio`) in the browser.
 6. Confirm the header and sidebar show the **Live fal.ai Mode** indicator.
 7. Enter one appropriate image-generation prompt (e.g., `"A minimalist sapphire glass perfume bottle on brushed obsidian"`).
-8. Manually click **Generate** (Send) **exactly once**.
+8. Manually click **Send** **exactly once**.
 9. Wait for the actual `fal.ai` Agent SDK response.
-10. Verify the generated image, Featured Stage preview, operation progress timeline, and Asset Dock handling.
-11. Check that the result is explicitly labelled as a live generation (`LIVE AI · fal-agent-sdk`).
-12. Switch back to `STUDIOFLOW_PROVIDER=mock` in `.env.local`.
-13. Restart the application.
-14. Verify that Demo Mode (`Demo Mode — Simulated Generation`) works without requiring `FAL_KEY`.
-15. Remove the local API key from `.env.local` when it is no longer needed.
+10. Verify the generated image, Featured Stage preview, operation progress timeline, and Asset Dock details (`LIVE AI · fal-agent-sdk`, `Image (Live AI)`).
+11. Switch back to `STUDIOFLOW_PROVIDER=mock` in `.env.local`.
+12. Restart the application.
+13. Verify that Demo Mode (`Demo Mode — Simulated Generation`) works without requiring `FAL_KEY`.
+14. Remove the local API key from `.env.local` when it is no longer needed.
 
 > **Credit Note:** The `@fal-ai/client` Agent SDK (`falAgent.stream()`) orchestrates planning and calls downstream image generation models on your fal account, which incurs usage credits on the owner's key for that single manual run.
 
