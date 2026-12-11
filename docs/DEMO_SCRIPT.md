@@ -1,33 +1,56 @@
-# StudioFlow — Demo Recording Script (3–5 Minutes)
+# StudioFlow NEXUS 3D — Evaluator Demo Script
 
-> **Recording note:** Segments marked **[MOCK DEMO]** can be recorded immediately at zero spend (`STUDIOFLOW_PROVIDER=mock`). Segments marked **[REQUIRES LIVE FAL AGENT TEST]** should only be recorded after running one live `STUDIOFLOW_PROVIDER=fal` session—never present a mock sample as live AI output.
+> **Zero-Credit Default:** StudioFlow NEXUS 3D runs in **Mock Mode** (`STUDIOFLOW_PROVIDER=mock` or unset) by default. This entire walkthrough runs locally with **no API key**, **no `fal.ai` requests**, and **zero credits spent**. Every simulated output is explicitly labelled as a demo asset and must never be presented as real AI output.
 
 ---
 
-## 0:00–0:30 · Product Introduction
-- **Screen:** Open `/` (Midnight Sapphire landing page).
-- **Narration:** Introduce StudioFlow as an AI creative production workspace built on Next.js, TypeScript, and the `@fal-ai/client` Agent SDK. Highlight the core problem: creators know what they want visually, but configuring models and parameters gets in the way.
-- **Action:** Hover over the hero CTAs and scroll briefly to `#features` and `#workflows`.
+## Mode Distinction at a Glance
 
-## 0:30–1:00 · First-Time User Experience
-- **Screen:** Click **Get Started Free** → lands on `/studio`.
-- **Narration:** Point out the three-zone spatial layout (collapsible left rail with prompt starters & recent sessions, central creative thread + floating composer, right-hand Asset Dock), and note the truthful topbar provider badge (`DEV MOCK · SAMPLE ASSETS ONLY` in mock mode, or `LIVE AI · FAL` in live mode).
-- **Action:** Click `+ New creation` to show a clean starting state.
+| Mode | Header & Sidebar Badges | Asset & Details Labels | Execution |
+|---|---|---|---|
+| **Mock Mode (Default)** | `Demo Mode — Simulated Generation` · `Mock Active · No External API` | `DEMO · SIMULATED`, `IMAGE (V1) · Simulated Demo`, `Image (Demo)` / `Local Demo Asset` | Local deterministic simulation using bundled assets in `public/samples/` and `public/images/stages/` |
+| **Live fal.ai Mode** (`STUDIOFLOW_PROVIDER=fal`) | `Live fal.ai Mode` · `FAL key configured · Agent access unverified` | `LIVE AI · fal-agent-sdk`, `Image (Live AI)` / provider-reported dimensions (or `Not reported by provider`) | Server-side `@fal-ai/client` Agent SDK (`falAgent.stream()`, `responses.answer()`, `responses.stream()`) |
 
-## 1:00–2:00 · Creative Prompt & Agent Conversation
-- **Screen:** `FloatingComposer` at the bottom of `/studio`.
-- **Narration:** Explain how users can pick an aspect ratio (`auto`, `1:1`, `16:9`, `9:16` — forwarded via `fal.generation_settings_overrides.preferences.aspect_ratio`) while unsupported V2 features (`Video · Soon`, `Attach · Soon`) are honestly disabled.
-- **Action [MOCK DEMO]:** Click a prompt starter or type `"please clarify"` and press `Enter`.
+---
 
-## 2:00–3:00 · Clarification, Generation Progress & Image Result
-- **Screen:** `CreativeThread` showing `OperationTimeline` and `ClarificationCard`.
-- **Narration:** Show how `waiting_for_input` renders an interactive `ClarificationCard`. Selecting an option calls `POST /api/agent` → `answerInput()` (`falAgent.responses.answer()` + `falAgent.responses.stream()` in live mode, or simulated in mock mode).
-- **Action [MOCK DEMO or REQUIRES LIVE FAL AGENT TEST]:** Select **Product still (SVG)** → click **Continue** → watch the operation timeline complete and the image appear in the thread and Asset Dock.
+## 1. Open the Landing Page (`/`)
+1. Run `npm run dev` (in default Mock Mode) and open `http://localhost:3000`.
+2. Observe the 5-stage Midnight Sapphire 3D spatial narrative in the top navigation pill:
+   - `Enter` (`#enter`) → `Describe` (`#describe`) → `Clarify` (`#clarify`) → `Generate` (`#generate`) → `Inspect` (`#inspect`).
+3. Click **Begin Story →** (or use the mouse wheel, keys `1`–`5`, or bottom stage dots) to step through the 3D scenes.
 
-## 3:00–4:00 · Asset Inspection & Conversation History
-- **Screen:** `AssetDock` and `MediaLightbox`.
-- **Narration:** Click **Inspect** to open the full-screen `MediaLightbox`, show metadata/provenance labels (`DEV MOCK SAMPLE · NOT REAL AI` vs. `LIVE AI · fal-agent-sdk`), press `Escape` to close, click **Reuse prompt**, and send a follow-up prompt showing `conversation` continuity and `localStorage` session restoration after a browser refresh.
+## 2. Enter the Studio (`/studio`)
+1. Click **Enter Studio →** in the top-right header to open `/studio`.
+2. Confirm the Mock Mode indicators in the top header (`Demo Mode — Simulated Generation` and `Mock Active · No External API`) and left sidebar footer (`Demo Mode — Simulated Generation` / `Local demo assets · Zero API calls`).
+3. Note the honest V1/V2 boundaries in the composer (`Image (V1)` active, `Video · Soon` and `Attach · Soon` disabled) and aspect ratio controls (`Ratio: Auto`, `1:1`, `16:9`, `9:16`).
 
-## 4:00–5:00 · Technical Architecture & Version 2 Decisions
-- **Screen:** Briefly show `src/lib/providers/fal-provider.ts` and `README.md`.
-- **Narration:** Summarize the provider adapter (`fal` vs. dev-only `mock` blocked in production), read-only `/api/health` diagnostics, and why uploads, video generation, auth, and model picking were intentionally deferred to Version 2.
+## 3. Submit a Creative Image Prompt
+1. Click **+ New Session** (or start directly from the welcome screen).
+2. Choose a starter chip (e.g., **Product hero**, **Editorial scene**, **Concept art**, **Environment**) or type a prompt such as `"A minimalist cobalt glass perfume bottle on dark stone"` and press `Enter` (use `Shift+Enter` for a newline).
+   - *Optional:* To preview interactive clarification, include `"please clarify"` in the prompt to trigger a `ClarificationCard` (`waiting_for_input`).
+
+## 4. Observe the Agent Response & Six Progress Stages
+1. In the left **Creative Thread**, watch the StudioFlow assistant response stream over SSE (`POST /api/agent`) with the `MOCK SAMPLE` badge.
+2. Expand or observe the **Operation Timeline** stepping through the six simulated progress stages:
+   1. `Understanding creative intent`
+   2. `Refining visual direction`
+   3. `Preparing composition`
+   4. `Simulating image generation`
+   5. `Creating demo output`
+   6. `Preparing asset inspection`
+   *(In **Live fal.ai Mode**, this timeline displays real `fal.operation` steps returned by the Agent SDK.)*
+
+## 5. Inspect the Generated Image on the Featured Stage
+1. Once completed, the resulting preview appears on the **Featured Stage** beside the thread (with a compact `Demo output · Active on Stage` reference in the thread so the image is not duplicated).
+2. Point out the `IMAGE (V1) · Simulated Demo` badge (or `LIVE AI · fal-agent-sdk` in Live Mode), prompt caption, **Reuse prompt**, **Download ↓**, **Open ↗**, **↻ Regenerate**, and **⛶ Expand** (opens the full-screen `MediaLightbox`; press `Escape` to close).
+
+## 6. Demonstrate the Asset Dock & Asset Details
+1. Open or inspect the right-hand **Session assets** dock (`Asset Dock` in the sidebar or **Assets** button in the header).
+2. Show the filter tabs (`All`, `Images`, `Mock`), the asset card (`DEMO · SIMULATED` or `LIVE AI`), and the **Inspect**, **Reuse**, and download (`↓`) actions.
+3. Review the **Asset Details** card at the bottom of the dock:
+   - **Mock Mode:** `Type: Image (Demo)`, `Dimensions: Local Demo Asset`, and `Prompt` with **Copy**.
+   - **Live fal.ai Mode:** `Type: Image (Live AI)`, `Dimensions: <width × height>` (or `Not reported by provider` if omitted), `Provider: fal-agent-sdk`, and `Prompt` with **Copy**.
+
+## 7. Verify Session History Persistence
+1. Send a follow-up refinement prompt (e.g., `"Shift to warmer amber rim lighting"`) to confirm conversation continuity.
+2. Refresh the browser page: the session appears under **RECENT SESSIONS** in the left sidebar (persisted in `localStorage` under the `v1` session schema) and restores messages and assets when selected.
