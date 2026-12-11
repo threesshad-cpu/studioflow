@@ -231,6 +231,28 @@ export class InMemoryRateLimiter implements RateLimiter {
   }
 }
 
+export async function executeUpstashCommand<T = unknown>(
+  restUrl: string,
+  restToken: string,
+  args: Array<string | number>
+): Promise<T> {
+  const response = await fetch(restUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${restToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(args),
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(`Distributed rate limiter returned HTTP ${response.status}`);
+  }
+  const data = (await response.json()) as { result?: T; error?: string };
+  if (data.error) throw new Error(data.error);
+  return data.result as T;
+}
+
 /**
  * Distributed Upstash Redis REST rate limiter for production serverless deployments.
  */
@@ -241,22 +263,8 @@ export class UpstashRateLimiter implements RateLimiter {
     private readonly getConfig: () => RateLimitConfig = getRateLimitConfig
   ) {}
 
-  private async redisCommand<T = unknown>(args: Array<string | number>): Promise<T> {
-    const response = await fetch(this.restUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.restToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(args),
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      throw new Error(`Distributed rate limiter returned HTTP ${response.status}`);
-    }
-    const data = (await response.json()) as { result?: T; error?: string };
-    if (data.error) throw new Error(data.error);
-    return data.result as T;
+  private redisCommand<T = unknown>(args: Array<string | number>): Promise<T> {
+    return executeUpstashCommand<T>(this.restUrl, this.restToken, args);
   }
 
   async acquire({
@@ -368,6 +376,168 @@ export class UpstashRateLimiter implements RateLimiter {
 
 const devLimiterSingleton = new InMemoryRateLimiter();
 
+export type LoginRateLimitConfig = {
+  windowMs: number;
+  maxAttemptsPerWindow: number;
+  lockoutFailures: number;
+  lockoutSeconds: number;
+};
+
+export type LoginRateDecision =
+  | { allowed: true }
+  | {
+      allowed: false;
+      status: 429;
+      reason: "rate_limited" | "cooldown_active";
+      retryAfterSeconds: number;
+      message: string;
+    };
+
+export interface LoginRateLimiter {
+  checkAttempt(clientId: string): Promise<LoginRateDecision>;
+  recordFailure(clientId: string): Promise<void>;
+  recordSuccess(clientId: string): Promise<void>;
+}
+
+export function getLoginRateLimitConfig(): LoginRateLimitConfig {
+  const parsePosInt = (val: string | undefined, fallback: number, min = 1, max = 3600): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < min || n > max) return fallback;
+    return Math.floor(n);
+  };
+
+  return {
+    windowMs: parsePosInt(process.env.STUDIOFLOW_LOGIN_WINDOW_SEC, 900, 30, 3600) * 1000,
+    maxAttemptsPerWindow: parsePosInt(process.env.STUDIOFLOW_LOGIN_MAX_ATTEMPTS, 10, 3, 50),
+    lockoutFailures: parsePosInt(process.env.STUDIOFLOW_LOGIN_LOCKOUT_FAILURES, 5, 2, 20),
+    lockoutSeconds: parsePosInt(process.env.STUDIOFLOW_LOGIN_LOCKOUT_SEC, 900, 30, 3600),
+  };
+}
+
+export class InMemoryLoginRateLimiter implements LoginRateLimiter {
+  private readonly attempts = new Map<string, number[]>();
+  private readonly failures = new Map<string, { count: number; lockoutUntil: number }>();
+
+  constructor(private readonly getConfig: () => LoginRateLimitConfig = getLoginRateLimitConfig) {}
+
+  async checkAttempt(clientId: string): Promise<LoginRateDecision> {
+    const cfg = this.getConfig();
+    const now = Date.now();
+
+    const failState = this.failures.get(clientId);
+    if (failState && failState.lockoutUntil > now) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((failState.lockoutUntil - now) / 1000));
+      return {
+        allowed: false,
+        status: 429,
+        reason: "cooldown_active",
+        retryAfterSeconds,
+        message: "Too many failed unlock attempts. Please wait before trying again.",
+      };
+    }
+
+    const recent = (this.attempts.get(clientId) ?? []).filter((ts) => now - ts < cfg.windowMs);
+    if (recent.length >= cfg.maxAttemptsPerWindow) {
+      const oldest = recent[0] ?? now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + cfg.windowMs - now) / 1000));
+      return {
+        allowed: false,
+        status: 429,
+        reason: "rate_limited",
+        retryAfterSeconds,
+        message: "Too many unlock requests. Please wait before trying again.",
+      };
+    }
+
+    recent.push(now);
+    this.attempts.set(clientId, recent);
+    return { allowed: true };
+  }
+
+  async recordFailure(clientId: string): Promise<void> {
+    const cfg = this.getConfig();
+    const now = Date.now();
+    const prev = this.failures.get(clientId);
+    const prevCount = prev && prev.lockoutUntil <= now ? prev.count : 0;
+    const nextCount = prevCount + 1;
+
+    if (nextCount >= cfg.lockoutFailures) {
+      this.failures.set(clientId, {
+        count: 0,
+        lockoutUntil: now + cfg.lockoutSeconds * 1000,
+      });
+    } else {
+      this.failures.set(clientId, { count: nextCount, lockoutUntil: 0 });
+    }
+  }
+
+  async recordSuccess(clientId: string): Promise<void> {
+    this.failures.delete(clientId);
+  }
+}
+
+export class UpstashLoginRateLimiter implements LoginRateLimiter {
+  constructor(
+    private readonly restUrl: string,
+    private readonly restToken: string,
+    private readonly getConfig: () => LoginRateLimitConfig = getLoginRateLimitConfig
+  ) {}
+
+  private redisCommand<T = unknown>(args: Array<string | number>): Promise<T> {
+    return executeUpstashCommand<T>(this.restUrl, this.restToken, args);
+  }
+
+  async checkAttempt(clientId: string): Promise<LoginRateDecision> {
+    const cfg = this.getConfig();
+    const windowSec = Math.max(30, Math.round(cfg.windowMs / 1000));
+
+    const lockTtl = await this.redisCommand<number>(["TTL", `sf:login:lock:${clientId}`]);
+    if (typeof lockTtl === "number" && lockTtl > 0) {
+      return {
+        allowed: false,
+        status: 429,
+        reason: "cooldown_active",
+        retryAfterSeconds: lockTtl,
+        message: "Too many failed unlock attempts. Please wait before trying again.",
+      };
+    }
+
+    const winKey = `sf:login:rl:${clientId}:${Math.floor(Date.now() / cfg.windowMs)}`;
+    const count = await this.redisCommand<number>(["INCR", winKey]);
+    if (count === 1) {
+      await this.redisCommand(["EXPIRE", winKey, windowSec]);
+    }
+    if (count > cfg.maxAttemptsPerWindow) {
+      return {
+        allowed: false,
+        status: 429,
+        reason: "rate_limited",
+        retryAfterSeconds: windowSec,
+        message: "Too many unlock requests. Please wait before trying again.",
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  async recordFailure(clientId: string): Promise<void> {
+    const cfg = this.getConfig();
+    const failKey = `sf:login:fail:${clientId}`;
+    const count = await this.redisCommand<number>(["INCR", failKey]);
+    await this.redisCommand(["EXPIRE", failKey, cfg.lockoutSeconds]);
+    if (count >= cfg.lockoutFailures) {
+      await this.redisCommand(["SET", `sf:login:lock:${clientId}`, "1", "EX", cfg.lockoutSeconds]);
+      await this.redisCommand(["DEL", failKey]);
+    }
+  }
+
+  async recordSuccess(clientId: string): Promise<void> {
+    await this.redisCommand(["DEL", `sf:login:fail:${clientId}`]);
+  }
+}
+
+const devLoginLimiterSingleton = new InMemoryLoginRateLimiter();
+
 export function isDistributedRateLimiterConfigured(): boolean {
   return Boolean(
     process.env.UPSTASH_REDIS_REST_URL?.trim() &&
@@ -376,8 +546,8 @@ export function isDistributedRateLimiterConfigured(): boolean {
 }
 
 /**
- * Multi-user authentication is not integrated in V1.
- * Do not infer authentication from environment variable presence.
+ * Multi-user OAuth/account authentication is not integrated in V1.
+ * Shared-password Live Mode gating is handled separately by live-auth.ts.
  */
 export const AUTHENTICATION_INTEGRATED = false;
 
@@ -389,6 +559,18 @@ export function getRateLimiter(): RateLimiter | null {
   }
   if (process.env.NODE_ENV !== "production") {
     return devLimiterSingleton;
+  }
+  return null;
+}
+
+export function getLoginRateLimiter(): LoginRateLimiter | null {
+  const url = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (url && token) {
+    return new UpstashLoginRateLimiter(url, token);
+  }
+  if (process.env.NODE_ENV !== "production") {
+    return devLoginLimiterSingleton;
   }
   return null;
 }

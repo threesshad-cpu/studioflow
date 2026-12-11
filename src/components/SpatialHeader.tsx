@@ -12,6 +12,8 @@ type SpatialHeaderProps = {
   healthStatus: HealthState;
   healthLabel: string;
   healthMessage: string;
+  liveUnlocked?: boolean;
+  onOpenAccessModal?: () => void;
   onToggleSidebar: () => void;
   onToggleDock: () => void;
 };
@@ -26,6 +28,8 @@ export function SpatialHeader({
   healthStatus,
   healthLabel,
   healthMessage,
+  liveUnlocked = false,
+  onOpenAccessModal,
   onToggleSidebar,
   onToggleDock,
 }: SpatialHeaderProps) {
@@ -91,6 +95,22 @@ export function SpatialHeader({
           <span className="health-dot" aria-hidden="true" />
           <span>{healthLabel}</span>
         </div>
+        {onOpenAccessModal && (
+          <button
+            type="button"
+            className={`access-header-btn ${liveUnlocked ? "unlocked" : ""}`}
+            onClick={onOpenAccessModal}
+            aria-label={liveUnlocked ? "Manage or lock Live Mode" : "Unlock Live Mode"}
+            title={
+              liveUnlocked
+                ? "Authenticated Live fal.ai Mode — click to lock"
+                : "Unlock Live fal.ai Mode with access password"
+            }
+          >
+            <span aria-hidden="true">{liveUnlocked ? "🔓" : "🔒"}</span>
+            <span>{liveUnlocked ? "Live · Lock" : "Unlock Live"}</span>
+          </button>
+        )}
         <button
           type="button"
           className={`dock-toggle-btn ${dockOpen ? "active" : ""}`}

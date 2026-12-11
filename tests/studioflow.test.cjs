@@ -72,10 +72,20 @@ const { getFalAgent } = loadTsModule("src/lib/fal-agent.ts");
 const { createMockProvider } = loadTsModule("src/lib/providers/mock-provider.ts");
 const {
   InMemoryRateLimiter,
+  InMemoryLoginRateLimiter,
+  UpstashLoginRateLimiter,
   getRateLimiter,
+  getLoginRateLimiter,
   hashClientIdentifier,
   resolveTrustedClientIp,
 } = loadTsModule("src/lib/rate-limit.ts");
+const {
+  LIVE_SESSION_COOKIE_NAME,
+  MIN_SESSION_SECRET_LEN,
+  createLiveSessionToken,
+  verifyLiveSessionToken,
+  verifyAccessPassword,
+} = loadTsModule("src/lib/live-auth.ts");
 const {
   parseHealthPayload,
   applySnapshotToMessages,
@@ -862,7 +872,536 @@ async function runTests() {
     }
   });
 
-  console.log(`PASSED ${results.length}/26 tests:`);
+  await test(27, "Password auth tokens sign, verify, reject tampering/expiry, and use constant-time checks", async () => {
+    const prevPwd = process.env.STUDIOFLOW_ACCESS_PASSWORD;
+    const prevSec = process.env.STUDIOFLOW_SESSION_SECRET;
+    try {
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "dummy-test-password-123";
+      process.env.STUDIOFLOW_SESSION_SECRET = "dummy-test-session-secret-0123456789abcdef";
+
+      assert.equal(verifyAccessPassword("dummy-test-password-123"), true);
+      assert.equal(verifyAccessPassword("wrong-password"), false);
+      assert.equal(verifyAccessPassword(""), false);
+
+      const now = 1_700_000_000_000;
+      const issued = createLiveSessionToken(now);
+      assert.equal(MIN_SESSION_SECRET_LEN, 32);
+      assert.equal(issued.maxAgeSeconds, 3600);
+      assert.ok(issued.token.includes("."));
+      assert.ok(!issued.token.includes("dummy-test-password-123"));
+      assert.ok(!issued.token.includes("dummy-test-session-secret"));
+
+      // Secrets shorter than 32 chars must fail closed
+      process.env.STUDIOFLOW_SESSION_SECRET = "too-short-31-chars-012345678901";
+      assert.throws(() => createLiveSessionToken(now));
+      assert.deepEqual(verifyLiveSessionToken(issued.token, now + 1_000), {
+        valid: false,
+        reason: "unconfigured",
+      });
+      process.env.STUDIOFLOW_SESSION_SECRET = "dummy-test-session-secret-0123456789abcdef";
+
+      const validRes = verifyLiveSessionToken(issued.token, now + 60_000);
+      assert.equal(validRes.valid, true);
+
+      // Tampered signature must fail
+      const [p, s] = issued.token.split(".");
+      const tamperedSig = `${p}.${s.slice(0, -1)}${s.endsWith("A") ? "B" : "A"}`;
+      assert.deepEqual(verifyLiveSessionToken(tamperedSig, now + 60_000), {
+        valid: false,
+        reason: "invalid",
+      });
+
+      // Expired token must fail
+      assert.deepEqual(verifyLiveSessionToken(issued.token, issued.expiresAt + 1_000), {
+        valid: false,
+        reason: "expired",
+      });
+
+      // Missing session secret must fail closed
+      delete process.env.STUDIOFLOW_SESSION_SECRET;
+      assert.deepEqual(verifyLiveSessionToken(issued.token, now + 1_000), {
+        valid: false,
+        reason: "unconfigured",
+      });
+    } finally {
+      if (prevPwd === undefined) delete process.env.STUDIOFLOW_ACCESS_PASSWORD;
+      else process.env.STUDIOFLOW_ACCESS_PASSWORD = prevPwd;
+      if (prevSec === undefined) delete process.env.STUDIOFLOW_SESSION_SECRET;
+      else process.env.STUDIOFLOW_SESSION_SECRET = prevSec;
+    }
+  });
+
+  await test(28, "Unlock/lock endpoints enforce password, Upstash brute-force limits, cookie flags, and redact secrets", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevProv = process.env.STUDIOFLOW_PROVIDER;
+    const prevPwd = process.env.STUDIOFLOW_ACCESS_PASSWORD;
+    const prevSec = process.env.STUDIOFLOW_SESSION_SECRET;
+    const prevMax = process.env.STUDIOFLOW_LOGIN_MAX_ATTEMPTS;
+    const prevLockFail = process.env.STUDIOFLOW_LOGIN_LOCKOUT_FAILURES;
+    const prevUpstashUrl = process.env.UPSTASH_REDIS_REST_URL;
+    const prevUpstashTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+    const capturedLogs = [];
+    const origLog = console.log;
+    console.log = (...args) => capturedLogs.push(args.join(" "));
+
+    try {
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "dummy-access-password-999";
+      process.env.STUDIOFLOW_SESSION_SECRET = "dummy-session-secret-0123456789abcdef";
+      process.env.STUDIOFLOW_LOGIN_MAX_ATTEMPTS = "10";
+      process.env.STUDIOFLOW_LOGIN_LOCKOUT_FAILURES = "3";
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
+      const { POST: unlockPost } = loadTsModule("src/app/api/auth/unlock/route.ts");
+      const { POST: lockPost } = loadTsModule("src/app/api/auth/lock/route.ts");
+
+      // 1. Production fails closed without Upstash Redis
+      process.env.NODE_ENV = "production";
+      assert.equal(getLoginRateLimiter(), null);
+      const prodFailRes = await unlockPost(
+        new Request("https://example.vercel.app/api/auth/unlock", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ password: "dummy-access-password-999" }),
+        })
+      );
+      assert.equal(prodFailRes.status, 503);
+
+      // 2. Development mode uses in-memory limiter: invalid password rejected 401 and brute-force triggers 429
+      process.env.NODE_ENV = "development";
+      const ipHeaders = { "content-type": "application/json", "x-forwarded-for": "10.0.0.55" };
+
+      for (let i = 0; i < 3; i++) {
+        const badRes = await unlockPost(
+          new Request("https://localhost/api/auth/unlock", {
+            method: "POST",
+            headers: ipHeaders,
+            body: JSON.stringify({ password: "wrong-password-attempt" }),
+          })
+        );
+        assert.equal(badRes.status, 401);
+        assert.equal(badRes.headers.get("set-cookie"), null);
+      }
+
+      const lockedOutRes = await unlockPost(
+        new Request("https://localhost/api/auth/unlock", {
+          method: "POST",
+          headers: ipHeaders,
+          body: JSON.stringify({ password: "dummy-access-password-999" }),
+        })
+      );
+      assert.equal(lockedOutRes.status, 429);
+      assert.ok(lockedOutRes.headers.get("retry-after"));
+
+      // 3. Valid password succeeds in production when Upstash (mocked) allows it, setting HttpOnly Secure SameSite=Lax cookie
+      process.env.NODE_ENV = "production";
+      process.env.UPSTASH_REDIS_REST_URL = "https://mock-upstash.local/pipeline";
+      process.env.UPSTASH_REDIS_REST_TOKEN = "dummy-upstash-token";
+
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes("mock-upstash.local")) {
+          const args = JSON.parse(String(init.body));
+          if (args[0] === "TTL") return new Response(JSON.stringify({ result: -2 }), { status: 200 });
+          if (args[0] === "INCR") return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+          return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+        }
+        return prevFetch(url, init);
+      };
+
+      try {
+        const okRes = await unlockPost(
+          new Request("https://example.vercel.app/api/auth/unlock", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ password: "dummy-access-password-999" }),
+          })
+        );
+        assert.equal(okRes.status, 200);
+        const okJson = await okRes.json();
+        assert.equal(okJson.unlocked, true);
+        assert.ok(typeof okJson.expiresAt === "number");
+        const setCookie = okRes.headers.get("set-cookie") || "";
+        assert.match(setCookie, new RegExp(`${LIVE_SESSION_COOKIE_NAME}=`));
+        assert.match(setCookie, /HttpOnly/i);
+        assert.match(setCookie, /SameSite=Lax/i);
+        assert.match(setCookie, /Secure/i);
+        assert.ok(!setCookie.includes("dummy-access-password-999"));
+        assert.ok(!setCookie.includes("dummy-session-secret"));
+
+        const lockRes = await lockPost(
+          new Request("https://example.vercel.app/api/auth/lock", { method: "POST" })
+        );
+        assert.equal(lockRes.status, 200);
+        assert.match(lockRes.headers.get("set-cookie") || "", /Max-Age=0/i);
+
+        // Verify UpstashLoginRateLimiter enforces 429 on active lockout
+        const upstashLoginLimiter = new UpstashLoginRateLimiter(
+          "https://mock-upstash.local",
+          "dummy-upstash-token"
+        );
+        globalThis.fetch = async () => new Response(JSON.stringify({ result: 120 }), { status: 200 });
+        const blocked = await upstashLoginLimiter.checkAttempt("client_x");
+        assert.equal(blocked.allowed, false);
+        assert.equal(blocked.status, 429);
+
+        // Verify InMemoryLoginRateLimiter resets on success and locks after consecutive failures
+        const memLoginLimiter = new InMemoryLoginRateLimiter();
+        for (let i = 0; i < 3; i++) {
+          assert.equal((await memLoginLimiter.checkAttempt("mem_client")).allowed, true);
+          await memLoginLimiter.recordFailure("mem_client");
+        }
+        assert.equal((await memLoginLimiter.checkAttempt("mem_client")).allowed, false);
+
+        // Verify LiveAccessModal includes required controls and never embeds secrets
+        const modalSrc = fs.readFileSync(path.join(ROOT, "src/components/LiveAccessModal.tsx"), "utf8");
+        assert.match(modalSrc, /Unlock Live Mode/);
+        assert.match(modalSrc, /Lock & Return to Demo Mode/);
+        assert.match(modalSrc, /showPassword \? "Hide" : "Show"/);
+        assert.doesNotMatch(modalSrc, /FAL_KEY/);
+        assert.doesNotMatch(modalSrc, /STUDIOFLOW_ACCESS_PASSWORD/);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+
+      // 4. Verify secrets never appeared in any structured logs
+      const allLogs = capturedLogs.join("\n");
+      assert.ok(!allLogs.includes("dummy-access-password-999"));
+      assert.ok(!allLogs.includes("dummy-session-secret"));
+      assert.ok(!allLogs.includes("wrong-password-attempt"));
+    } finally {
+      console.log = origLog;
+      process.env.NODE_ENV = prevEnv;
+      if (prevProv === undefined) delete process.env.STUDIOFLOW_PROVIDER;
+      else process.env.STUDIOFLOW_PROVIDER = prevProv;
+      if (prevPwd === undefined) delete process.env.STUDIOFLOW_ACCESS_PASSWORD;
+      else process.env.STUDIOFLOW_ACCESS_PASSWORD = prevPwd;
+      if (prevSec === undefined) delete process.env.STUDIOFLOW_SESSION_SECRET;
+      else process.env.STUDIOFLOW_SESSION_SECRET = prevSec;
+      if (prevMax === undefined) delete process.env.STUDIOFLOW_LOGIN_MAX_ATTEMPTS;
+      else process.env.STUDIOFLOW_LOGIN_MAX_ATTEMPTS = prevMax;
+      if (prevLockFail === undefined) delete process.env.STUDIOFLOW_LOGIN_LOCKOUT_FAILURES;
+      else process.env.STUDIOFLOW_LOGIN_LOCKOUT_FAILURES = prevLockFail;
+      if (prevUpstashUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+      else process.env.UPSTASH_REDIS_REST_URL = prevUpstashUrl;
+      if (prevUpstashTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      else process.env.UPSTASH_REDIS_REST_TOKEN = prevUpstashTok;
+    }
+  });
+
+  await test(29, "Server enforces Live Mode session on /api/agent & /api/health/agent while keeping public Mock Mode active", async () => {
+    const prevEnv = process.env.NODE_ENV;
+    const prevProv = process.env.STUDIOFLOW_PROVIDER;
+    const prevPwd = process.env.STUDIOFLOW_ACCESS_PASSWORD;
+    const prevSec = process.env.STUDIOFLOW_SESSION_SECRET;
+    const prevKey = process.env.FAL_KEY;
+    const prevUpstashUrl = process.env.UPSTASH_REDIS_REST_URL;
+    const prevUpstashTok = process.env.UPSTASH_REDIS_REST_TOKEN;
+
+    const falProviderPath = path.resolve(ROOT, "src/lib/providers/fal-provider.ts");
+    const origFalProviderEntry = cache.get(falProviderPath);
+    let mockedFalCalls = 0;
+
+    try {
+      process.env.STUDIOFLOW_PROVIDER = "fal";
+      process.env.STUDIOFLOW_ACCESS_PASSWORD = "dummy-agent-password-777";
+      process.env.STUDIOFLOW_SESSION_SECRET = "dummy-agent-session-secret-0123456789abcd";
+      process.env.FAL_KEY = "dummy-fal-key-never-used-online";
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
+      // Replace fal-provider in module cache with a strict offline mock
+      cache.set(falProviderPath, {
+        exports: {
+          FAL_AGENT_MODEL_LABEL: "fal-agent-sdk",
+          createFalProvider: () => ({
+            mode: "fal",
+            async *streamTurn({ input }) {
+              mockedFalCalls += 1;
+              yield {
+                id: "resp_mocked_fal_1",
+                status: "completed",
+                output_text: `Mocked fal reply for: ${input}`,
+                artifacts: [
+                  {
+                    id: "art_mocked_fal_1",
+                    is_mock: false,
+                    provider: "fal",
+                    files: [{ url: "https://v3.fal.media/files/mock/ok.jpg", mime_type: "image/jpeg" }],
+                  },
+                ],
+                pending_inputs: [],
+                operations: [{ id: "op1", name: "mocked-fal-model", kind: "generation", status: "completed" }],
+                error: null,
+                conversation_id: "conv_mocked_fal_1",
+                phase: "finished",
+                sequence_number: 1,
+                provider: "fal",
+                is_mock: false,
+                model: "fal-agent-sdk",
+                prompt: input,
+              };
+            },
+            async *answerInput() {},
+          }),
+        },
+      });
+
+      const { POST: agentPost } = loadTsModule("src/app/api/agent/route.ts");
+      const { GET: healthGet } = loadTsModule("src/app/api/health/route.ts");
+      const { GET: agentHealthGet } = loadTsModule("src/app/api/health/agent/route.ts");
+      const { GET: modelsHealthGet } = loadTsModule("src/app/api/health/models/route.ts");
+      const { POST: lockPost } = loadTsModule("src/app/api/auth/lock/route.ts");
+
+      // 1. Public visitor /api/health stays locked (runtimeProvider resolves to "mock")
+      const publicHealthJson = await (
+        await healthGet(new Request("https://example.vercel.app/api/health"))
+      ).json();
+      assert.equal(publicHealthJson.liveAccess.unlocked, false);
+      assert.equal(parseHealthPayload(publicHealthJson).runtimeProvider, "mock");
+
+      // 2. Public visitor can still run Mock Mode (requestedMode: "mock") without credentials
+      process.env.NODE_ENV = "production";
+      const publicMockRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            input: "Cobalt perfume bottle",
+            outputMode: "image",
+            requestedMode: "mock",
+          }),
+        })
+      );
+      assert.equal(publicMockRes.status, 200);
+      const publicMockText = await publicMockRes.text();
+      assert.match(publicMockText, /"is_mock":true/);
+      assert.equal(mockedFalCalls, 0);
+
+      // 3. Unauthenticated direct Live request (omitting requestedMode or requesting "fal") rejected 401
+      for (const bodyObj of [
+        { input: "Live attempt without mode", outputMode: "image" },
+        { input: "Live attempt explicit", outputMode: "image", requestedMode: "fal" },
+      ]) {
+        const unauthRes = await agentPost(
+          new Request("https://example.vercel.app/api/agent", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(bodyObj),
+          })
+        );
+        assert.equal(unauthRes.status, 401);
+      }
+      assert.equal(mockedFalCalls, 0);
+
+      // 4. Unauthenticated /api/health/agent & /api/health/models are rejected 401 (never call fal.ai)
+      const unauthHealthAgent = await agentHealthGet(
+        new Request("https://example.vercel.app/api/health/agent")
+      );
+      assert.equal(unauthHealthAgent.status, 401);
+
+      const unauthModelsHealth = await modelsHealthGet(
+        new Request("https://example.vercel.app/api/health/models")
+      );
+      assert.equal(unauthModelsHealth.status, 401);
+
+      // 5. Tampered and expired cookies rejected 401
+      const { token } = createLiveSessionToken();
+      const tamperedCookie = `${LIVE_SESSION_COOKIE_NAME}=${encodeURIComponent(token + "x")}`;
+      const tamperedRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie: tamperedCookie },
+          body: JSON.stringify({ input: "Tampered cookie", outputMode: "image", requestedMode: "fal" }),
+        })
+      );
+      assert.equal(tamperedRes.status, 401);
+
+      const expired = createLiveSessionToken(Date.now() - 40_000_000);
+      const expiredRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie: `${LIVE_SESSION_COOKIE_NAME}=${encodeURIComponent(expired.token)}`,
+          },
+          body: JSON.stringify({ input: "Expired cookie", outputMode: "image", requestedMode: "fal" }),
+        })
+      );
+      assert.equal(expiredRes.status, 401);
+      assert.equal(mockedFalCalls, 0);
+
+      // 6. Authenticated Live request in production STILL requires Upstash rate limiter (fails closed 503)
+      const validCookie = `${LIVE_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`;
+      const noUpstashRes = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie: validCookie },
+          body: JSON.stringify({ input: "Valid cookie without upstash", outputMode: "image", requestedMode: "fal" }),
+        })
+      );
+      assert.equal(noUpstashRes.status, 503);
+      assert.equal(mockedFalCalls, 0);
+
+      // 7. Authenticated Live request with mocked Upstash rate limiter & revocation store reaches mocked falProvider (zero fal.ai network)
+      process.env.UPSTASH_REDIS_REST_URL = "https://mock-upstash.local/pipeline";
+      process.env.UPSTASH_REDIS_REST_TOKEN = "dummy-upstash-token";
+      const prevFetch = globalThis.fetch;
+      const revokedStore = new Set();
+      let rateLimitExceedMode = false;
+
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes("mock-upstash.local")) {
+          const args = JSON.parse(String(init.body));
+          if (args[0] === "SET") {
+            if (String(args[1]).startsWith("sf:auth:revoked:")) {
+              revokedStore.add(String(args[1]));
+            }
+            return new Response(JSON.stringify({ result: "OK" }), { status: 200 });
+          }
+          if (args[0] === "GET") {
+            const key = String(args[1]);
+            return new Response(JSON.stringify({ result: revokedStore.has(key) ? "1" : null }), { status: 200 });
+          }
+          if (args[0] === "TTL") return new Response(JSON.stringify({ result: -2 }), { status: 200 });
+          if (args[0] === "INCR") {
+            if (rateLimitExceedMode && String(args[1]).startsWith("sf:rl:")) {
+              return new Response(JSON.stringify({ result: 999 }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: 1 }), { status: 200 });
+        }
+        return prevFetch(url, init);
+      };
+
+      try {
+        const authedHealthJson = await (
+          await healthGet(
+            new Request("https://example.vercel.app/api/health", {
+              headers: { cookie: validCookie },
+            })
+          )
+        ).json();
+        assert.equal(authedHealthJson.liveAccess.unlocked, true);
+        assert.equal(parseHealthPayload(authedHealthJson).runtimeProvider, "fal");
+
+        const authedRes = await agentPost(
+          new Request("https://example.vercel.app/api/agent", {
+            method: "POST",
+            headers: { "content-type": "application/json", cookie: validCookie },
+            body: JSON.stringify({
+              input: "Sapphire monolith",
+              outputMode: "image",
+              requestedMode: "fal",
+              idempotencyKey: "auth-live-test-key-1",
+            }),
+          })
+        );
+        assert.equal(authedRes.status, 200);
+        const sse = await authedRes.text();
+        assert.match(sse, /"is_mock":false/);
+        assert.match(sse, /"provider":"fal"/);
+        assert.equal(mockedFalCalls, 1);
+
+        // Verify generation rate limiter remains active (mock Upstash returning count > limit -> 429)
+        rateLimitExceedMode = true;
+        const limitedRes = await agentPost(
+          new Request("https://example.vercel.app/api/agent", {
+            method: "POST",
+            headers: { "content-type": "application/json", cookie: validCookie },
+            body: JSON.stringify({
+              input: "Sapphire monolith 2",
+              outputMode: "image",
+              requestedMode: "fal",
+              idempotencyKey: "auth-live-test-key-2",
+            }),
+          })
+        );
+        assert.equal(limitedRes.status, 429);
+        assert.equal(mockedFalCalls, 1);
+        rateLimitExceedMode = false;
+
+        // Verify server-side session revocation: locking invalidates replay of the previously valid cookie
+        const lockRes = await lockPost(
+          new Request("https://example.vercel.app/api/auth/lock", {
+            method: "POST",
+            headers: { cookie: validCookie },
+          })
+        );
+        assert.equal(lockRes.status, 200);
+        assert.equal(revokedStore.size, 1);
+
+        const replayAgentRes = await agentPost(
+          new Request("https://example.vercel.app/api/agent", {
+            method: "POST",
+            headers: { "content-type": "application/json", cookie: validCookie },
+            body: JSON.stringify({
+              input: "Replay revoked cookie",
+              outputMode: "image",
+              requestedMode: "fal",
+              idempotencyKey: "auth-live-test-key-3",
+            }),
+          })
+        );
+        assert.equal(replayAgentRes.status, 401);
+        assert.equal(mockedFalCalls, 1);
+
+        const replayModelsRes = await modelsHealthGet(
+          new Request("https://example.vercel.app/api/health/models", {
+            headers: { cookie: validCookie },
+          })
+        );
+        assert.equal(replayModelsRes.status, 401);
+
+        const replayHealthJson = await (
+          await healthGet(
+            new Request("https://example.vercel.app/api/health", {
+              headers: { cookie: validCookie },
+            })
+          )
+        ).json();
+        assert.equal(replayHealthJson.liveAccess.unlocked, false);
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+
+      // 8. Server in Mock Mode rejects requestedMode: "fal" with 403
+      process.env.STUDIOFLOW_PROVIDER = "mock";
+      const mockServerReject = await agentPost(
+        new Request("https://example.vercel.app/api/agent", {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie: validCookie },
+          body: JSON.stringify({
+            input: "Attempt live on mock server",
+            outputMode: "image",
+            requestedMode: "fal",
+          }),
+        })
+      );
+      assert.equal(mockServerReject.status, 403);
+    } finally {
+      if (origFalProviderEntry) cache.set(falProviderPath, origFalProviderEntry);
+      else cache.delete(falProviderPath);
+      process.env.NODE_ENV = prevEnv;
+      if (prevProv === undefined) delete process.env.STUDIOFLOW_PROVIDER;
+      else process.env.STUDIOFLOW_PROVIDER = prevProv;
+      if (prevPwd === undefined) delete process.env.STUDIOFLOW_ACCESS_PASSWORD;
+      else process.env.STUDIOFLOW_ACCESS_PASSWORD = prevPwd;
+      if (prevSec === undefined) delete process.env.STUDIOFLOW_SESSION_SECRET;
+      else process.env.STUDIOFLOW_SESSION_SECRET = prevSec;
+      if (prevKey === undefined) delete process.env.FAL_KEY;
+      else process.env.FAL_KEY = prevKey;
+      if (prevUpstashUrl === undefined) delete process.env.UPSTASH_REDIS_REST_URL;
+      else process.env.UPSTASH_REDIS_REST_URL = prevUpstashUrl;
+      if (prevUpstashTok === undefined) delete process.env.UPSTASH_REDIS_REST_TOKEN;
+      else process.env.UPSTASH_REDIS_REST_TOKEN = prevUpstashTok;
+    }
+  });
+
+  console.log(`PASSED ${results.length}/29 tests:`);
   for (const r of results) {
     console.log(`  [${r.status}] ${r.id}: ${r.name}`);
   }

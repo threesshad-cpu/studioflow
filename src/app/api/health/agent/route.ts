@@ -1,14 +1,19 @@
+import { NextRequest } from "next/server";
 import { createFalClient } from "@fal-ai/client";
 import { getProviderSelection, ProviderConfigError } from "@/lib/agent-provider";
 import { isLiveFalDisabledForTest } from "@/lib/fal-agent";
 import { buildSdkErrorResponse, type DiagnosticResponse } from "@/lib/fal-health";
+import {
+  isLiveAccessAuthConfigured,
+  verifyRequestLiveSessionWithRevocation,
+} from "@/lib/live-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const METHOD = "agent.conversations.list";
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
     const { mode } = getProviderSelection();
     if (mode === "mock") {
@@ -28,6 +33,40 @@ export async function GET() {
       method: METHOD,
     };
     return Response.json(payload, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  if (!isLiveAccessAuthConfigured()) {
+    return Response.json(
+      {
+        status: "error",
+        message: "Live Mode access authentication is not configured on the server.",
+        method: METHOD,
+      } satisfies DiagnosticResponse,
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const session = await verifyRequestLiveSessionWithRevocation(request);
+  if (!session.valid) {
+    if (session.reason === "revocation_unavailable") {
+      return Response.json(
+        {
+          status: "error",
+          message: "Session verification store is unavailable.",
+          method: METHOD,
+        } satisfies DiagnosticResponse,
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    return Response.json(
+      {
+        status: "authentication_failed",
+        reason: "missing_permission",
+        message: "Unlock Live Mode with the access password to run fal Agent diagnostics.",
+        method: METHOD,
+      } satisfies DiagnosticResponse,
+      { status: 401, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   if (isLiveFalDisabledForTest()) {

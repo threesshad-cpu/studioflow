@@ -10,18 +10,36 @@ import {
   type Snapshot,
 } from "@/types/studio";
 
+export type LiveAccessState = {
+  serverLiveConfigured: boolean;
+  passwordAuthConfigured: boolean;
+  unlocked: boolean;
+  expiresAt: number | null;
+};
+
 export type HealthCheckResult = {
   runtimeProvider: RuntimeProvider;
+  serverProvider: RuntimeProvider;
   healthStatus: HealthState;
   healthMessage: string;
+  liveAccess: LiveAccessState;
+};
+
+const EMPTY_LIVE_ACCESS: LiveAccessState = {
+  serverLiveConfigured: false,
+  passwordAuthConfigured: false,
+  unlocked: false,
+  expiresAt: null,
 };
 
 export function parseHealthPayload(data: unknown): HealthCheckResult {
   if (!data || typeof data !== "object") {
     return {
       runtimeProvider: "unknown",
+      serverProvider: "unknown",
       healthStatus: "error",
       healthMessage: "Provider status unavailable",
+      liveAccess: EMPTY_LIVE_ACCESS,
     };
   }
 
@@ -32,22 +50,47 @@ export function parseHealthPayload(data: unknown): HealthCheckResult {
     provider?: unknown;
     isMock?: unknown;
     providerError?: unknown;
+    liveAccess?: unknown;
   };
 
   if (typeof obj.providerError === "string" && obj.providerError.trim()) {
     return {
       runtimeProvider: "unknown",
+      serverProvider: "unknown",
       healthStatus: "error",
       healthMessage: obj.providerError,
+      liveAccess: EMPTY_LIVE_ACCESS,
     };
   }
 
-  let runtimeProvider: RuntimeProvider = "unknown";
+  let serverProvider: RuntimeProvider = "unknown";
   if (obj.provider === "mock" || obj.isMock === true) {
-    runtimeProvider = "mock";
+    serverProvider = "mock";
   } else if (obj.provider === "fal" && obj.isMock === false) {
-    runtimeProvider = "fal";
+    serverProvider = "fal";
   }
+
+  const hasLiveAccessObj = Boolean(obj.liveAccess && typeof obj.liveAccess === "object");
+  const rawAccess = hasLiveAccessObj ? (obj.liveAccess as Record<string, unknown>) : null;
+  const liveAccess: LiveAccessState = rawAccess
+    ? {
+        serverLiveConfigured: rawAccess.serverLiveConfigured === true,
+        passwordAuthConfigured: rawAccess.passwordAuthConfigured === true,
+        unlocked: serverProvider === "fal" && rawAccess.unlocked === true,
+        expiresAt:
+          typeof rawAccess.expiresAt === "number" && Number.isFinite(rawAccess.expiresAt)
+            ? rawAccess.expiresAt
+            : null,
+      }
+    : EMPTY_LIVE_ACCESS;
+
+  // Never silently upgrade public visitors to Live Mode when liveAccess is reported locked.
+  const runtimeProvider: RuntimeProvider =
+    serverProvider === "fal" && hasLiveAccessObj
+      ? liveAccess.unlocked
+        ? "fal"
+        : "mock"
+      : serverProvider;
 
   let healthStatus: HealthState = "error";
   if (obj.status === "configured" || obj.configured === true) {
@@ -65,7 +108,7 @@ export function parseHealthPayload(data: unknown): HealthCheckResult {
           ? "Development mock provider active."
           : "Provider status unavailable.";
 
-  return { runtimeProvider, healthStatus, healthMessage };
+  return { runtimeProvider, serverProvider, healthStatus, healthMessage, liveAccess };
 }
 
 export function normalizeSnapshot(raw: unknown): Snapshot {

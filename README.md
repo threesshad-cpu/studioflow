@@ -3,7 +3,7 @@
 StudioFlow NEXUS 3D is a conversational, image-first AI creative production workspace built with Next.js 15, React 19, TypeScript, Three.js / React Three Fiber, and the `@fal-ai/client` fal Agent SDK (`1.11.0-alpha.4`). Users enter through a five-stage 3D spatial landing experience (`/`) and collaborate in `/studio` with a conversational creative agent over Server-Sent Events (SSE), inspect outputs on a Featured Stage with variation switching, and manage outputs in the contextual Asset Dock. See the one-page product write-up at [PRODUCT_WRITEUP.md](PRODUCT_WRITEUP.md).
 
 > **Important Credit & Verification Notice**
-> - **Assignment Prototype Status:** StudioFlow NEXUS 3D is an assignment prototype, not a fully production-ready public service. Public production deployment in Live Mode still requires integrating user authentication (`AUTHENTICATION_INTEGRATED`) and configuring distributed Upstash Redis rate limiting (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`); otherwise `POST /api/agent` fails closed (`503`) in production.
+> - **Assignment Prototype Status:** StudioFlow NEXUS 3D is an assignment prototype, not a multi-tenant public SaaS. Public visitors run in zero-credit Mock Mode by default. Enabling authorized Live Mode in production requires `STUDIOFLOW_PROVIDER=fal`, `FAL_KEY`, `STUDIOFLOW_ACCESS_PASSWORD`, `STUDIOFLOW_SESSION_SECRET` (32+ characters), and Upstash Redis (`UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`); otherwise Live Mode endpoints fail closed (`503`) and unauthenticated Live requests return `401`. Multi-user OAuth remains deferred to Version 2.
 > - **Mock/Demo Mode is the default** (`STUDIOFLOW_PROVIDER=mock` or unset) and runs completely locally with **zero external `fal.ai` requests** and **no API key required**.
 > - **Verification Split:** One owner-performed manual live `fal.ai` image-generation test (`STUDIOFLOW_PROVIDER=fal`, `fal-agent-sdk`, `fal-ai/nano-banana-2` `COMPLETED`) was completed successfully. Automated checks and GitHub Actions CI run strictly in **Mock Mode / mocked SDK responses only** with zero live API calls or credits spent. Video generation was not tested and remains deferred to Version 2.
 
@@ -67,7 +67,12 @@ StudioFlow NEXUS 3D is a conversational, image-first AI creative production work
   ```
   > Never commit `.env.local` or paste real keys into client code, logs, or screenshots.
   >
-  > **Production-only fail-closed variables** (only needed if deploying Live Mode in `NODE_ENV=production`; see [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md)): `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and (for controlled private beta without user auth) `STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA`.
+  > **Password-Protected Live Mode Variables (Vercel / Server-Only, never prefix with `NEXT_PUBLIC_`):**
+  > - `STUDIOFLOW_PROVIDER=fal` — enables Live Mode capability on the server (public visitors still remain in Mock Mode unless authenticated).
+  > - `FAL_KEY` — server-side fal.ai API key.
+  > - `STUDIOFLOW_ACCESS_PASSWORD` — shared private access password required to unlock Live Mode via `POST /api/auth/unlock`.
+  > - `STUDIOFLOW_SESSION_SECRET` — strong random HMAC-SHA256 signing secret (minimum 32 characters, e.g. `openssl rand -hex 32`) for the `HttpOnly`, `Secure`, `SameSite=Lax` session cookie (1-hour default TTL with Redis revocation on lock).
+  > - `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` — required in `NODE_ENV=production` for brute-force login protection and distributed generation rate limiting (otherwise `/api/auth/unlock` and `/api/agent` Live Mode fail closed with HTTP `503`).
 
 ---
 
@@ -94,10 +99,12 @@ npm run build
 npm run start
 ```
 
-### Read-Only Health Endpoints
-- `GET /api/health` — Returns active `provider` (`"mock"` or `"fal"`), `isMock`, and whether `FAL_KEY` is configured on the server (never triggers upstream generation).
-- `GET /api/health/agent` — Returns `demo_mode` in Mock Mode; in Live Mode validates `FAL_KEY` presence and calls `client.agent.conversations.list({ limit: 1 })`.
-- `GET /api/health/models` — Returns `demo_mode` in Mock Mode; in Live Mode checks reachability of public `https://api.fal.ai/v1/models`.
+### API & Health Endpoints
+- `POST /api/agent` — Streams Mock Mode locally for public visitors (`requestedMode: "mock"` or when `STUDIOFLOW_PROVIDER=mock`); when `STUDIOFLOW_PROVIDER=fal`, requires a valid password-unlocked `HttpOnly` session (`401` if missing/expired/revoked; `503` if auth or production Upstash Redis is unconfigured) before calling the fal Agent SDK.
+- `POST /api/auth/unlock` & `POST /api/auth/lock` — Password unlock (Upstash brute-force protected, constant-time SHA-256 comparison, 1-hour signed cookie) and logout with Redis `jti` revocation.
+- `GET /api/health` — Returns active `provider` (`"mock"` or `"fal"`), `isMock`, `FAL_KEY` presence boolean, and `liveAccess` unlock state (never triggers upstream generation).
+- `GET /api/health/agent` — Returns `demo_mode` in Mock Mode; in Live Mode (`STUDIOFLOW_PROVIDER=fal`), requires a valid unlocked Live Mode session (`401` if unauthenticated) before calling `client.agent.conversations.list({ limit: 1 })`.
+- `GET /api/health/models` — Returns `demo_mode` in Mock Mode; in Live Mode (`STUDIOFLOW_PROVIDER=fal`), requires a valid unlocked Live Mode session (`401` if unauthenticated) before checking public `https://api.fal.ai/v1/models` reachability.
 
 ---
 

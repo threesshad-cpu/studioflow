@@ -1,6 +1,6 @@
 import { sanitizeMessage } from "@/lib/fal-health";
 
-export type LogOperation = "streamTurn" | "answerInput" | "health";
+export type LogOperation = "streamTurn" | "answerInput" | "health" | "auth.unlock";
 export type LogStatus = "ok" | "error" | "rate_limited" | "aborted" | "rejected";
 
 export type StructuredLogEvent = {

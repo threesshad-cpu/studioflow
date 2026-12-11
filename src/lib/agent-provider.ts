@@ -82,12 +82,17 @@ export function getProviderSelection(): {
   );
 }
 
-export async function getAgentProvider(): Promise<AgentProvider> {
+export async function getAgentProvider(requestedMode?: ProviderMode): Promise<AgentProvider> {
   const { mode } = getProviderSelection();
+  const targetMode: ProviderMode = requestedMode ?? mode;
 
-  if (mode === "mock") {
+  if (targetMode === "mock") {
     const { createMockProvider } = await import("@/lib/providers/mock-provider");
     return createMockProvider();
+  }
+
+  if (mode !== "fal") {
+    throw new ProviderConfigError("Live fal.ai Mode is disabled on this server.");
   }
 
   const { createFalProvider } = await import("@/lib/providers/fal-provider");

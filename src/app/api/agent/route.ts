@@ -1,11 +1,19 @@
 import crypto from "node:crypto";
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { getAgentProvider, ProviderConfigError } from "@/lib/agent-provider";
+import {
+  getAgentProvider,
+  getProviderSelection,
+  ProviderConfigError,
+  type ProviderMode,
+} from "@/lib/agent-provider";
 import { extractSdkErrorDetails, sanitizeMessage } from "@/lib/fal-health";
+import {
+  isLiveAccessAuthConfigured,
+  verifyRequestLiveSessionWithRevocation,
+} from "@/lib/live-auth";
 import { logServerEvent } from "@/lib/logger";
 import {
-  AUTHENTICATION_INTEGRATED,
   getRateLimiter,
   hashClientIdentifier,
   resolveTrustedClientIp,
@@ -60,6 +68,7 @@ const promptRequestSchema = z
     conversation: z.string().regex(SAFE_ID_PATTERN, "Invalid conversation identifier.").optional(),
     aspectRatio: z.enum(["auto", "1:1", "16:9", "9:16"]).optional(),
     outputMode: z.enum(["auto", "image", "video"]).optional(),
+    requestedMode: z.enum(["mock", "fal"]).optional(),
     idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/, "Invalid idempotencyKey.").optional(),
   })
   .strict();
@@ -70,6 +79,7 @@ const answerRequestSchema = z
     inputRequestId: z.string().trim().regex(SAFE_ID_PATTERN, "Invalid inputRequestId."),
     answer: answerSchema,
     conversation: z.string().regex(SAFE_ID_PATTERN, "Invalid conversation identifier.").optional(),
+    requestedMode: z.enum(["mock", "fal"]).optional(),
     idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/, "Invalid idempotencyKey.").optional(),
   })
   .strict();
@@ -163,9 +173,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let provider;
+  let serverSelection;
   try {
-    provider = await getAgentProvider();
+    serverSelection = getProviderSelection();
   } catch (error) {
     const message =
       error instanceof ProviderConfigError
@@ -188,40 +198,114 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const isProductionFal = process.env.NODE_ENV === "production" && provider.mode === "fal";
-  if (
-    isProductionFal &&
-    !AUTHENTICATION_INTEGRATED &&
-    process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA !== "true"
-  ) {
+  const requestedMode = payload.requestedMode;
+  if (serverSelection.mode === "mock" && requestedMode === "fal") {
     logServerEvent({
       timestamp: new Date().toISOString(),
       requestId,
       operation,
-      provider: provider.mode,
+      provider: "mock",
       startedAt,
       completedAt: new Date().toISOString(),
       durationMs: Date.now() - startedAtMs,
       status: "rejected",
-      httpStatus: 503,
-      errorClass: "auth_not_integrated",
+      httpStatus: 403,
+      errorClass: "live_mode_disabled",
     });
     return Response.json(
-      {
-        error:
-          "Live generation in production is disabled because user authentication is not integrated. See docs/PRODUCTION_READINESS.md.",
-      },
-      { status: 503, headers: { "X-Request-Id": requestId } }
+      { error: "Live fal.ai Mode is disabled on this server." },
+      { status: 403, headers: { "X-Request-Id": requestId } }
     );
   }
 
+  const effectiveMode: ProviderMode =
+    requestedMode === "mock" ? "mock" : serverSelection.mode;
+
+  if (effectiveMode === "fal") {
+    if (!isLiveAccessAuthConfigured()) {
+      logServerEvent({
+        timestamp: new Date().toISOString(),
+        requestId,
+        operation,
+        provider: "fal",
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedAtMs,
+        status: "rejected",
+        httpStatus: 503,
+        errorClass: "live_auth_unconfigured",
+      });
+      return Response.json(
+        {
+          error:
+            "Live generation is disabled because Live Mode access authentication is not configured on the server.",
+        },
+        { status: 503, headers: { "X-Request-Id": requestId } }
+      );
+    }
+
+    const session = await verifyRequestLiveSessionWithRevocation(request);
+    if (!session.valid) {
+      if (session.reason === "revocation_unavailable") {
+        logServerEvent({
+          timestamp: new Date().toISOString(),
+          requestId,
+          operation,
+          provider: "fal",
+          startedAt,
+          completedAt: new Date().toISOString(),
+          durationMs: Date.now() - startedAtMs,
+          status: "rejected",
+          httpStatus: 503,
+          errorClass: "session_revocation_unavailable",
+        });
+        return Response.json(
+          {
+            error:
+              "Live generation is temporarily unavailable because session verification store (Upstash Redis) is not reachable.",
+          },
+          { status: 503, headers: { "X-Request-Id": requestId } }
+        );
+      }
+
+      const errorClass =
+        session.reason === "expired"
+          ? "live_session_expired"
+          : session.reason === "revoked"
+            ? "live_session_revoked"
+            : "unauthorized_live_access";
+      logServerEvent({
+        timestamp: new Date().toISOString(),
+        requestId,
+        operation,
+        provider: "fal",
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedAtMs,
+        status: "rejected",
+        httpStatus: 401,
+        errorClass,
+      });
+      return Response.json(
+        {
+          error:
+            session.reason === "expired" || session.reason === "revoked"
+              ? "Your Live Mode session expired or was locked. Please unlock Live Mode again."
+              : "Authentication required to use Live fal.ai Mode.",
+        },
+        { status: 401, headers: { "X-Request-Id": requestId } }
+      );
+    }
+  }
+
+  const isProductionFal = process.env.NODE_ENV === "production" && effectiveMode === "fal";
   const limiter = getRateLimiter();
   if (isProductionFal && !limiter) {
     logServerEvent({
       timestamp: new Date().toISOString(),
       requestId,
       operation,
-      provider: provider.mode,
+      provider: effectiveMode,
       startedAt,
       completedAt: new Date().toISOString(),
       durationMs: Date.now() - startedAtMs,
@@ -235,6 +319,31 @@ export async function POST(request: NextRequest) {
           "Live generation is disabled in production until distributed rate limiting (Upstash Redis) is configured.",
       },
       { status: 503, headers: { "X-Request-Id": requestId } }
+    );
+  }
+
+  let provider;
+  try {
+    provider = await getAgentProvider(effectiveMode);
+  } catch (error) {
+    const message =
+      error instanceof ProviderConfigError
+        ? error.message
+        : "Agent provider configuration is invalid.";
+    logServerEvent({
+      timestamp: new Date().toISOString(),
+      requestId,
+      operation,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      durationMs: Date.now() - startedAtMs,
+      status: "error",
+      httpStatus: 500,
+      errorClass: "provider_config_error",
+    });
+    return Response.json(
+      { error: message },
+      { status: 500, headers: { "X-Request-Id": requestId } }
     );
   }
 

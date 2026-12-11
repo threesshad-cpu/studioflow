@@ -1,4 +1,10 @@
+import { NextRequest } from "next/server";
 import { getProviderSelection, ProviderConfigError } from "@/lib/agent-provider";
+import { isLiveFalDisabledForTest } from "@/lib/fal-agent";
+import {
+  isLiveAccessAuthConfigured,
+  verifyRequestLiveSessionWithRevocation,
+} from "@/lib/live-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,7 +18,7 @@ type PublicModelsHealthResponse = {
   message: string;
 };
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
     const selection = getProviderSelection();
     if (selection.mode === "mock") {
@@ -42,6 +48,50 @@ export async function GET() {
         message,
       } satisfies PublicModelsHealthResponse,
       { status: 500, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (!isLiveAccessAuthConfigured()) {
+    return Response.json(
+      {
+        catalog_status: "error",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        message: "Live Mode access authentication is not configured on the server.",
+      } satisfies PublicModelsHealthResponse,
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const session = await verifyRequestLiveSessionWithRevocation(request);
+  if (!session.valid) {
+    const status = session.reason === "revocation_unavailable" ? 503 : 401;
+    return Response.json(
+      {
+        catalog_status: "error",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        message:
+          status === 503
+            ? "Session verification store is unavailable."
+            : "Unlock Live Mode with the access password to check live model catalog reachability.",
+      } satisfies PublicModelsHealthResponse,
+      { status, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (isLiveFalDisabledForTest()) {
+    return Response.json(
+      {
+        catalog_status: "error",
+        authentication_tested: false,
+        account_access_status: "unverified_public_catalog_only",
+        scope: "public_catalog_only",
+        message: "External fal model catalog requests are disabled during automated tests.",
+      } satisfies PublicModelsHealthResponse,
+      { status: 503, headers: { "Cache-Control": "no-store" } }
     );
   }
 

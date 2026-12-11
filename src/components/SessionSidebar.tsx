@@ -22,6 +22,7 @@ type SessionSidebarProps = {
   onOpenGallery: () => void;
   onFocusThread: () => void;
   onToggleCollapse: () => void;
+  onOpenAccessModal?: () => void;
 };
 
 const PROJECTS = [
@@ -68,6 +69,7 @@ export function SessionSidebar({
   onOpenGallery,
   onFocusThread,
   onToggleCollapse,
+  onOpenAccessModal,
 }: SessionSidebarProps) {
   const historyRef = useRef<HTMLDivElement>(null);
 
@@ -260,9 +262,20 @@ export function SessionSidebar({
           <small>
             {isMockMode
               ? "Local demo assets · Zero API calls"
-              : "Server-side @fal-ai/client · Credits apply"}
+              : "Authenticated Live Session · Credits apply"}
           </small>
         </div>
+        {onOpenAccessModal && (
+          <button
+            type="button"
+            className="sidebar-access-btn"
+            onClick={onOpenAccessModal}
+            title={isMockMode ? "Unlock Live Mode" : "Lock Live Mode"}
+            aria-label={isMockMode ? "Unlock Live Mode" : "Lock Live Mode"}
+          >
+            {isMockMode ? "Unlock" : "Lock"}
+          </button>
+        )}
       </div>
     </aside>
   );

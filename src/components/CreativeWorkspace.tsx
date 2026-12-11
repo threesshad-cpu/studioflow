@@ -6,6 +6,7 @@ import { AssetDock } from "@/components/AssetDock";
 import { CreativeThread } from "@/components/CreativeThread";
 import { FeaturedStage } from "@/components/FeaturedStage";
 import { FloatingComposer } from "@/components/FloatingComposer";
+import { LiveAccessModal } from "@/components/LiveAccessModal";
 import { SessionSidebar } from "@/components/SessionSidebar";
 import { SpatialHeader } from "@/components/SpatialHeader";
 
@@ -21,6 +22,7 @@ import {
   MAX_STORED_SESSIONS,
   parseHealthPayload,
   saveSessionsToStorage,
+  type LiveAccessState,
 } from "@/lib/studio-state";
 import {
   type AspectRatioOption,
@@ -58,6 +60,15 @@ export function CreativeWorkspace() {
   const [notice, setNotice] = useState("");
 
   const [runtimeProvider, setRuntimeProvider] = useState<RuntimeProvider>("unknown");
+  const [serverProvider, setServerProvider] = useState<RuntimeProvider>("unknown");
+  const [liveAccess, setLiveAccess] = useState<LiveAccessState>({
+    serverLiveConfigured: false,
+    passwordAuthConfigured: false,
+    unlocked: false,
+    expiresAt: null,
+  });
+  const [accessModalOpen, setAccessModalOpen] = useState(false);
+  const [accessModalError, setAccessModalError] = useState("");
   const [healthStatus, setHealthStatus] = useState<HealthState>("loading");
   const [healthMessage, setHealthMessage] = useState("Checking provider...");
 
@@ -161,11 +172,20 @@ export function CreativeWorkspace() {
       const data = await response.json();
       const parsed = parseHealthPayload(data);
       setRuntimeProvider(parsed.runtimeProvider);
+      setServerProvider(parsed.serverProvider);
+      setLiveAccess(parsed.liveAccess);
       setHealthStatus(parsed.healthStatus);
       setHealthMessage(parsed.healthMessage);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setRuntimeProvider("unknown");
+      setServerProvider("unknown");
+      setLiveAccess({
+        serverLiveConfigured: false,
+        passwordAuthConfigured: false,
+        unlocked: false,
+        expiresAt: null,
+      });
       setHealthStatus("error");
       setHealthMessage("Provider status unavailable");
     }
@@ -195,14 +215,17 @@ export function CreativeWorkspace() {
     };
   }, [refreshHealth]);
 
-  const isMockRuntime = runtimeProvider === "mock";
+  const isLiveUnlocked = runtimeProvider === "fal" && liveAccess.unlocked;
+  const effectiveRuntimeProvider: RuntimeProvider =
+    runtimeProvider === "fal" && !liveAccess.unlocked ? "mock" : runtimeProvider;
+  const isMockRuntime = !isLiveUnlocked;
 
   const healthLabel =
     healthStatus === "loading"
       ? "Checking provider..."
-      : healthStatus === "error" || runtimeProvider === "unknown"
+      : healthStatus === "error" || effectiveRuntimeProvider === "unknown"
         ? "Provider status unavailable"
-        : runtimeProvider === "mock"
+        : !isLiveUnlocked
           ? "Mock Active · No External API"
           : healthStatus === "configured"
             ? "FAL key configured · Agent access unverified"
@@ -238,6 +261,13 @@ export function CreativeWorkspace() {
   async function consumeStream(response: Response, assistantId: string, fallbackPrompt?: string) {
     if (!response.ok || !response.body) {
       const data = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        void refreshHealth();
+        setAccessModalError(
+          data.error || "Live Mode session expired or unauthorized. Enter password to unlock."
+        );
+        setAccessModalOpen(true);
+      }
       throw new Error(data.error || "Could not start the agent.");
     }
 
@@ -353,7 +383,9 @@ export function CreativeWorkspace() {
     };
     const assistantId = crypto.randomUUID();
     const idempotencyKey = crypto.randomUUID();
-    const optimisticProvider = runtimeProvider === "unknown" ? undefined : runtimeProvider;
+    const optimisticProvider: "fal" | "mock" | undefined =
+      effectiveRuntimeProvider === "unknown" ? undefined : effectiveRuntimeProvider;
+    const requestedMode: "fal" | "mock" = isLiveUnlocked ? "fal" : "mock";
     const controller = new AbortController();
     activeStreamAbortRef.current = controller;
 
@@ -364,19 +396,14 @@ export function CreativeWorkspace() {
         id: assistantId,
         role: "assistant",
         text:
-          runtimeProvider === "fal"
+          isLiveUnlocked
             ? "Connecting to fal Agent SDK…"
             : "Starting Demo Mode — Simulated Generation…",
         status: "queued",
         pending: true,
-        isMock:
-          runtimeProvider === "mock"
-            ? true
-            : runtimeProvider === "fal"
-              ? false
-              : undefined,
+        isMock: !isLiveUnlocked,
         provider: optimisticProvider,
-        model: runtimeProvider === "fal" ? "fal-agent-sdk" : undefined,
+        model: isLiveUnlocked ? "fal-agent-sdk" : undefined,
         prompt: clean,
       },
     ]);
@@ -394,6 +421,7 @@ export function CreativeWorkspace() {
           conversation: conversation ?? undefined,
           aspectRatio,
           outputMode,
+          requestedMode,
           idempotencyKey,
         }),
       });
@@ -449,6 +477,8 @@ export function CreativeWorkspace() {
       )
     );
 
+    const requestedMode: "fal" | "mock" = isLiveUnlocked ? "fal" : "mock";
+
     try {
       const response = await fetch("/api/agent", {
         method: "POST",
@@ -459,6 +489,7 @@ export function CreativeWorkspace() {
           inputRequestId,
           answer,
           conversation: conversation ?? undefined,
+          requestedMode,
           idempotencyKey,
         }),
       });
@@ -620,6 +651,10 @@ export function CreativeWorkspace() {
           requestAnimationFrame(() => composerInputRef.current?.focus());
         }}
         onToggleCollapse={() => setSidebarCollapsed(true)}
+        onOpenAccessModal={() => {
+          setAccessModalError("");
+          setAccessModalOpen(true);
+        }}
       />
 
       <section className="spatial-stage">
@@ -629,10 +664,15 @@ export function CreativeWorkspace() {
           assetCount={sessionAssets.length}
           projectLabel={PROJECT_LABELS[activeProject] ?? "Creative agent"}
           sessionTitle={activeTitle}
-          runtimeProvider={runtimeProvider}
+          runtimeProvider={effectiveRuntimeProvider}
           healthStatus={healthStatus}
           healthLabel={healthLabel}
           healthMessage={healthMessage}
+          liveUnlocked={isLiveUnlocked}
+          onOpenAccessModal={() => {
+            setAccessModalError("");
+            setAccessModalOpen(true);
+          }}
           onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
           onToggleDock={() => setDockOpen((o) => !o)}
         />
@@ -773,6 +813,25 @@ export function CreativeWorkspace() {
           setLightboxAsset(null);
         }}
         onClose={() => setLightboxAsset(null)}
+      />
+
+      <LiveAccessModal
+        open={accessModalOpen}
+        serverProvider={serverProvider}
+        liveAccess={liveAccess}
+        initialError={accessModalError}
+        onClose={() => {
+          setAccessModalOpen(false);
+          setAccessModalError("");
+        }}
+        onUnlocked={async () => {
+          await refreshHealth();
+          setNotice("Live fal.ai Mode unlocked for this session.");
+        }}
+        onLocked={async () => {
+          await refreshHealth();
+          setNotice("Locked Live Mode. Returned to zero-credit Demo Mode.");
+        }}
       />
     </main>
   );

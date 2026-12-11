@@ -2141,6 +2141,211 @@ a:focus-visible {
   }
 }
 
+.access-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 21, 35, 0.78);
+  color: var(--text-primary);
+  font-family: var(--font-mono), monospace;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.access-header-btn:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(24, 34, 56, 0.9);
+}
+
+.access-header-btn.unlocked {
+  color: #93c5fd;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(36, 104, 183, 0.2);
+}
+
+.sidebar-access-btn {
+  margin-left: auto;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-family: var(--font-mono), monospace;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.sidebar-access-btn:hover {
+  color: var(--text-primary);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.access-dialog {
+  width: min(460px, 100%);
+  border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(11, 15, 26, 0.97);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: lightboxPop 0.2s ease-out both;
+}
+
+.access-dialog-body {
+  padding: 18px 20px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.access-dialog-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.access-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.access-label {
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.access-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.access-input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(6, 9, 17, 0.9);
+  color: var(--text-primary);
+  font-size: 13.5px;
+}
+
+.access-input:focus {
+  outline: none;
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+}
+
+.access-toggle-btn {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-secondary);
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.access-toggle-btn:hover {
+  color: var(--text-primary);
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.access-error {
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 113, 133, 0.45);
+  background: rgba(251, 113, 133, 0.12);
+  color: #fecdd3;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.access-info-box,
+.access-unlocked-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(255, 255, 255, 0.03);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.access-info-box strong,
+.access-unlocked-meta strong {
+  font-size: 13px;
+  color: var(--text-primary);
+  display: block;
+}
+
+.access-info-box span,
+.access-unlocked-meta span {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.access-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.access-secondary-btn,
+.access-submit-btn,
+.access-lock-btn {
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.access-secondary-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: var(--text-secondary);
+}
+
+.access-secondary-btn:hover {
+  color: var(--text-primary);
+}
+
+.access-submit-btn {
+  background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+  color: #ffffff;
+}
+
+.access-submit-btn:disabled,
+.access-lock-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.access-lock-btn {
+  background: rgba(251, 113, 133, 0.14);
+  border-color: rgba(251, 113, 133, 0.42);
+  color: #fecdd3;
+}
+
 .mobile-studio-tabs {
   display: none;
 }

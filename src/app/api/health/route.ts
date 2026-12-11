@@ -1,4 +1,9 @@
+import { NextRequest } from "next/server";
 import { getProviderSelection, ProviderConfigError, type ProviderMode } from "@/lib/agent-provider";
+import {
+  isLiveAccessAuthConfigured,
+  verifyRequestLiveSessionWithRevocation,
+} from "@/lib/live-auth";
 import {
   AUTHENTICATION_INTEGRATED,
   isDistributedRateLimiterConfigured,
@@ -14,15 +19,22 @@ type HealthResponse = {
   provider: ProviderMode;
   isMock: boolean;
   mockAllowed: boolean;
+  liveAccess: {
+    serverLiveConfigured: boolean;
+    passwordAuthConfigured: boolean;
+    unlocked: boolean;
+    expiresAt: number | null;
+  };
   readiness: {
     distributedRateLimiterConfigured: boolean;
     authenticationIntegrated: boolean;
+    liveAccessAuthConfigured: boolean;
     unauthenticatedBetaEnabled: boolean;
   };
   providerError?: string;
 };
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   let provider: ProviderMode = "mock";
   let mockAllowed = true;
   let providerError: string | undefined;
@@ -42,12 +54,21 @@ export async function GET() {
   const configured = provider === "mock" ? true : hasFalKey;
   const status: HealthResponse["status"] = configured ? "configured" : "missing_key";
 
+  const passwordAuthConfigured = isLiveAccessAuthConfigured();
+  const session =
+    provider === "fal"
+      ? await verifyRequestLiveSessionWithRevocation(request)
+      : { valid: false as const, reason: "missing" as const };
+  const unlocked = provider === "fal" && session.valid;
+
   const message =
     provider === "mock"
       ? "Demo Mode — Simulated Generation active (local demo assets only, zero external API calls)."
-      : hasFalKey
-        ? "Live fal.ai Mode enabled (FAL_KEY present on server; no generation executed yet)."
-        : "Live fal.ai Mode is selected, but FAL_KEY is missing on the server. Add it to .env.local and restart.";
+      : !hasFalKey
+        ? "Live fal.ai Mode is selected, but FAL_KEY is missing on the server. Add it to .env.local and restart."
+        : unlocked
+          ? "Live fal.ai Mode unlocked for this authenticated session."
+          : "Demo Mode active for public visitors; unlock Live Mode with access password.";
 
   const payload: HealthResponse = {
     configured,
@@ -56,11 +77,17 @@ export async function GET() {
     provider,
     isMock: provider === "mock",
     mockAllowed,
+    liveAccess: {
+      serverLiveConfigured: provider === "fal" && hasFalKey,
+      passwordAuthConfigured,
+      unlocked,
+      expiresAt: unlocked && session.valid ? session.expiresAt : null,
+    },
     readiness: {
       distributedRateLimiterConfigured: isDistributedRateLimiterConfigured(),
       authenticationIntegrated: AUTHENTICATION_INTEGRATED,
-      unauthenticatedBetaEnabled:
-        provider === "mock" || process.env.STUDIOFLOW_ALLOW_UNAUTHENTICATED_BETA === "true",
+      liveAccessAuthConfigured: passwordAuthConfigured,
+      unauthenticatedBetaEnabled: false,
     },
     ...(providerError ? { providerError } : {}),
   };
